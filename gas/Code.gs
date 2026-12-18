@@ -14,7 +14,7 @@
 
 // ───────────────────────────── 상수 ─────────────────────────────
 
-var VERSION = "1.1.0";
+var VERSION = "1.2.0";
 var SERVICE_NAME = "onair-desk";
 
 var ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
@@ -55,6 +55,16 @@ var LEVEL_GUIDE = {
 };
 
 var VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"];
+// 출연 인원 (brief, importEpisodes 공통)
+var MIN_SPEAKERS = 2;
+var MAX_SPEAKERS = 6;
+// 이름을 비운 화자에게 디렉터가 지어 주는 이름의 최대 글자 수 (자동 작명이 실패하면 아래 목록에서 고름)
+var AUTO_NAME_MAX = 12;
+var FALLBACK_NAMES = {
+  ko: ["하람", "도윤", "지아", "서진", "나래", "태오", "다온", "이안", "새봄", "윤슬"],
+  ja: ["ハルト", "ユイ", "ソウタ", "ミオ", "レン", "アオイ", "ヒナタ", "ツムギ", "カイ", "ミナト"],
+  other: ["Alex", "Sam", "Jordan", "Taylor", "Morgan", "Casey", "Riley", "Avery", "Quinn", "Rowan"]
+};
 var AUTO_VOICE_ORDER = ["F3", "M3", "F4", "M4", "F5", "M5", "F2", "M2", "F1", "M1"];
 
 var DEFAULT_MODELS = {
@@ -97,7 +107,7 @@ var SETTINGS_DEFAULTS = [
   { key: "tone", value: "friendly", description: "톤: friendly / debate / playful / interview / news" },
   { key: "targetTurns", value: 28, description: "대화 턴 수 (8~80)" },
   { key: "webSearch", value: true, description: "기획 단계에서 웹 검색으로 주제 사실 확인 → 모든 화자가 참고 (TRUE/FALSE)" },
-  { key: "ttsSpeed", value: 1.05, description: "TTS 속도 (0.85~1.35)" },
+  { key: "ttsSpeed", value: 0.95, description: "TTS 속도 (0.85~1.35, 기본 0.95; 낮을수록 천천히)" },
   { key: "ttsSteps", value: "auto", description: "TTS 품질 스텝 (auto / 5 / 8 / 12)" },
   { key: "overlapMs", value: 120, description: "화자 교대 겹침 ms (0~400)" },
   { key: "prefillSeconds", value: 210, description: "첫 구간 일괄 생성 길이(초, 0~300; 0이면 끔). 출연진 중 최고 수준 모델이 이만큼을 한 번에 만든 뒤 재생 시작" },
@@ -358,7 +368,7 @@ function sanitizeSettings_(raw) {
   s.targetTurns = tt === null ? 28 : Math.round(clamp_(tt, 8, 80));
 
   var sp = numOrNull_(raw.ttsSpeed);
-  s.ttsSpeed = sp === null ? 1.05 : Math.round(clamp_(sp, 0.85, 1.35) * 100) / 100;
+  s.ttsSpeed = sp === null ? 0.95 : Math.round(clamp_(sp, 0.85, 1.35) * 100) / 100;
 
   var stRaw = String(raw.ttsSteps === undefined ? "" : raw.ttsSteps).trim().toLowerCase();
   var stNum = numOrNull_(raw.ttsSteps);
@@ -668,7 +678,8 @@ function actionFinish_(p) {
 // ───────────────────────────── start ─────────────────────────────
 
 function actionStart_(p) {
-  var brief = validateBrief_(p.brief);
+  // 이름을 비운 화자는 디렉터가 주제에 맞게 지어 준다 (아래 callDirector_)
+  var brief = validateBrief_(p.brief, { allowEmptyNames: true });
   var settings = getSettings_();
   var hostIndex = resolveHostIndex_(brief.speakers);
 
@@ -759,6 +770,7 @@ function actionStart_(p) {
       e.title = dir.title;
       e.outline = dir.outline;
       e.research = dir.facts;
+      e.speakers = dir.speakers;
       e.adPlan = adPlan;
       e.plannedLines = computePlannedLines_(e.targetTurns, adPlan);
       e.status = "live";
@@ -773,7 +785,12 @@ function actionStart_(p) {
   return { reused: false, episode: finalEp, usage: dir.usage, totals: finalEp.totals };
 }
 
-function validateBrief_(brief) {
+/**
+ * brief 검증. opts.allowEmptyNames(start)면 빈 이름을 허용한다 → 디렉터가 주제에 맞게 작명.
+ * importEpisodes처럼 완성 회차를 검증할 때는 이름 1~20자 필수.
+ */
+function validateBrief_(brief, opts) {
+  var allowEmptyNames = !!(opts && opts.allowEmptyNames);
   if (!brief || typeof brief !== "object" || Array.isArray(brief)) {
     throw appError_("BAD_REQUEST", "brief가 필요합니다.");
   }
@@ -783,8 +800,8 @@ function validateBrief_(brief) {
   if (topicLen > 500) throw appError_("BAD_REQUEST", "주제는 500자 이하로 입력하세요.");
 
   var list = brief.speakers;
-  if (!Array.isArray(list) || list.length < 2 || list.length > 4) {
-    throw appError_("BAD_REQUEST", "출연 인원은 2~4명이어야 합니다.");
+  if (!Array.isArray(list) || list.length < MIN_SPEAKERS || list.length > MAX_SPEAKERS) {
+    throw appError_("BAD_REQUEST", "출연 인원은 " + MIN_SPEAKERS + "~" + MAX_SPEAKERS + "명이어야 합니다.");
   }
   var speakers = list.map(function (s, i) {
     if (!s || typeof s !== "object") throw appError_("BAD_REQUEST", "화자 #" + (i + 1) + " 정보가 올바르지 않습니다.");
@@ -794,7 +811,9 @@ function validateBrief_(brief) {
     var level = String(s.level || "").trim();
     var voice = String(s.voice || "").trim().toUpperCase();
     var nl = Array.from(name).length;
-    if (nl < 1 || nl > 20) throw appError_("BAD_REQUEST", "화자 #" + (i + 1) + " 이름은 1~20자여야 합니다.");
+    if (nl > 20 || (nl < 1 && !allowEmptyNames)) {
+      throw appError_("BAD_REQUEST", "화자 #" + (i + 1) + " 이름은 " + (allowEmptyNames ? "20자 이하" : "1~20자") + "여야 합니다.");
+    }
     if (Array.from(role).length > 20) throw appError_("BAD_REQUEST", "화자 #" + (i + 1) + " 역할은 20자 이하여야 합니다.");
     if (Array.from(persona).length > 200) throw appError_("BAD_REQUEST", "화자 #" + (i + 1) + " 캐릭터는 200자 이하여야 합니다.");
     if (LEVELS.indexOf(level) < 0) throw appError_("BAD_REQUEST", "화자 #" + (i + 1) + " 수준이 올바르지 않습니다.");
@@ -804,11 +823,21 @@ function validateBrief_(brief) {
   return { topic: topic, speakers: speakers };
 }
 
-/** 브레이크 진행자: '진행자' → '공동 진행자' → 0 */
+/**
+ * 브레이크 진행자 (역할은 사용자가 자유롭게 적는다):
+ * '진행자' → 진행 역할(진행이 들어가고 '공동'이 없는 것, MC·사회자·앵커·호스트) → 공동 진행('진행'이 들어간 나머지) → 0
+ */
 function resolveHostIndex_(speakers) {
+  var roles = speakers.map(function (s) { return String((s && s.role) || "").trim(); });
+  var compact = roles.map(function (r) { return r.replace(/\s+/g, "").toLowerCase(); });
+  var HOST_WORDS = ["mc", "엠씨", "사회자", "앵커", "호스트", "host", "anchor", "메인mc"];
   var i;
-  for (i = 0; i < speakers.length; i++) if (String(speakers[i].role || "").trim() === "진행자") return i;
-  for (i = 0; i < speakers.length; i++) if (String(speakers[i].role || "").trim() === "공동 진행자") return i;
+  for (i = 0; i < roles.length; i++) if (roles[i] === "진행자") return i;
+  for (i = 0; i < compact.length; i++) {
+    var c = compact[i];
+    if ((c.indexOf("진행") >= 0 && c.indexOf("공동") < 0) || HOST_WORDS.indexOf(c) >= 0) return i;
+  }
+  for (i = 0; i < compact.length; i++) if (compact[i].indexOf("진행") >= 0) return i;
   return 0;
 }
 
@@ -847,10 +876,58 @@ var DIRECTOR_SCHEMA = {
   additionalProperties: false
 };
 
-/** 회차 기획. useSearch면 web_search 서버 도구로 주제를 조사하고 리서치 노트(facts)를 만든다. */
+/** 이름을 비운 화자가 있으면 names(작명 결과)를 요구하는 디렉터 스키마 */
+function directorSchema_(needNames) {
+  if (!needNames) return DIRECTOR_SCHEMA;
+  var s = cloneJson_(DIRECTOR_SCHEMA);
+  s.properties.names = { type: "array", items: { type: "string" } };
+  s.required = s.required.concat(["names"]);
+  return s;
+}
+
+/** 디렉터가 지은 이름 정리: 한 줄, 따옴표·괄호·기호 제거, 길이 제한 */
+function cleanAutoName_(v) {
+  var s = oneLine_(v).replace(emojiRe_(), "");
+  s = stripWrappingQuotes_(s).replace(/[()（）\[\]{}<>"'“”‘’「」『』:：#*`~|\\\/]/g, "").replace(/\s+/g, " ").trim();
+  var chars = Array.from(s);
+  if (chars.length > AUTO_NAME_MAX) s = chars.slice(0, AUTO_NAME_MAX).join("").trim();
+  return s;
+}
+
+/**
+ * 빈 이름 채우기: 디렉터가 준 names를 순서대로 쓰고, 비었거나 다른 화자와 겹치면 언어별 기본 이름 목록에서 고른다.
+ * @return Speaker[] (이름이 모두 채워진 사본)
+ */
+function fillSpeakerNames_(speakers, names, language) {
+  var out = speakers.map(function (s) { return { name: s.name, role: s.role, persona: s.persona, level: s.level, voice: s.voice }; });
+  var used = {};
+  out.forEach(function (s) { if (s.name) used[s.name.toLowerCase()] = true; });
+  var pool = FALLBACK_NAMES[language] || FALLBACK_NAMES.other;
+  var given = Array.isArray(names) ? names : [];
+  var k = 0;
+  out.forEach(function (s) {
+    if (s.name) return;
+    var name = cleanAutoName_(given[k]);
+    k++;
+    if (!name || used[name.toLowerCase()]) {
+      name = "";
+      for (var j = 0; j < pool.length; j++) {
+        if (!used[pool[j].toLowerCase()]) { name = pool[j]; break; }
+      }
+      if (!name) name = pool[0] + " " + (Object.keys(used).length + 1);
+    }
+    used[name.toLowerCase()] = true;
+    s.name = name;
+  });
+  return out;
+}
+
+/** 회차 기획. useSearch면 web_search 서버 도구로 주제를 조사하고 리서치 노트(facts)를 만든다. 빈 이름은 주제에 맞게 작명. */
 function callDirector_(ep, useSearch) {
   var cfg = getModelConfig_("director");
   var lang = langName_(ep.language);
+  var unnamed = [];
+  ep.speakers.forEach(function (s, i) { if (!s.name) unnamed.push(i); });
   var system = [
     "You are the showrunner of a podcast. You plan episodes that several cast members will then perform as a natural, unscripted-sounding conversation.",
     "Plan for spoken audio: the episode is voiced by a text-to-speech engine.",
@@ -861,8 +938,9 @@ function callDirector_(ep, useSearch) {
   ].join("\n");
 
   var cast = ep.speakers.map(function (s, i) {
-    return "#" + i + " " + s.name + " — " + (s.role || "cast member") + ". " + (s.persona || "") + " Level: " + s.level + ".";
+    return "#" + i + " " + (s.name || "(no name yet)") + " — " + (s.role || "cast member") + ". " + (s.persona || "") + " Level: " + s.level + ".";
   }).join("\n");
+  var script = ep.language === "ko" ? " Write it in Hangul." : ep.language === "ja" ? " Write it in Japanese script (katakana is fine)." : "";
 
   var user = [
     "Plan a new podcast episode.",
@@ -877,15 +955,19 @@ function callDirector_(ep, useSearch) {
     "- \"outline\": 4 to 6 discussion points in order, each a short phrase (at most 60 characters), covering the discussion between the opening and the wrap-up. No numbering, no markdown.",
     useSearch
       ? "- \"facts\": 5 to 8 short background facts from your research that the cast can rely on during the show, each one sentence of at most 120 characters. Only facts supported by the search results. Write numbers, dates and units the way they are spoken in " + lang + " (Korean examples: \"이천이십육 년\", \"삼십 퍼센트\"). You may name the source organization inside the sentence, but no URLs, parentheses or markdown."
-      : "- \"facts\": an empty array."
-  ].join("\n");
+      : "- \"facts\": an empty array.",
+    unnamed.length
+      ? "- \"names\": exactly " + unnamed.length + " name" + (unnamed.length > 1 ? "s" : "") + ", one for each cast member marked (no name yet), in this order: " +
+        unnamed.map(function (i) { return "#" + i; }).join(", ") + ". Give each a natural " + lang + " name that fits this episode's topic and that person's role and character, so the name itself feels at home in the show (it may gently hint at the topic). Easy to say aloud, at most 8 characters, clearly different from the other cast names. A given name or a short nickname only: no titles, honorifics, numbers, emoji or quotes." + script
+      : null
+  ].filter(function (x) { return x !== null; }).join("\n");
 
   var res = callClaude_({
     model: cfg.model,
     effort: cfg.effort,
     system: system,
     blocks: [{ type: "text", text: user }],
-    schema: DIRECTOR_SCHEMA,
+    schema: directorSchema_(unnamed.length > 0),
     tools: useSearch ? [WEB_SEARCH_TOOL] : null,
     maxTokens: useSearch ? DIRECTOR_SEARCH_MAX_TOKENS : MAX_TOKENS
   });
@@ -905,7 +987,8 @@ function callDirector_(ep, useSearch) {
       return cleanLine_(String(x === null || x === undefined ? "" : x).replace(/^\s*(\d+[.)]|[-•·])\s*/, ""), 200, "");
     }).filter(function (x) { return !!x; }).slice(0, 8);
   }
-  return { title: title, outline: outline, facts: facts, usage: res.usage, stopReason: res.stopReason };
+  var speakers = unnamed.length ? fillSpeakerNames_(ep.speakers, data.names, ep.language) : ep.speakers;
+  return { title: title, outline: outline, facts: facts, speakers: speakers, usage: res.usage, stopReason: res.stopReason };
 }
 
 // ───────────────────────────── 재사용 (1.5) ─────────────────────────────
@@ -1869,7 +1952,8 @@ function buildSystemBrief_(ep) {
   out.push("- 1 to 3 sentences, at most " + maxChars + " characters. Opening, closing and sponsor reads may use up to 4 sentences.");
   out.push("- No stage directions, markdown, emoji, lists, URLs or parentheses.");
   out.push("- Write numbers, dates, units and symbols the way they are spoken in " + lang + " (Korean examples: \"이천이십육 년\", \"삼십 퍼센트\"). Spell out abbreviations.");
-  out.push("- Expression tags <laugh>, <sigh>, <breath> only when they truly fit; most turns use none.");
+  out.push("- Write for the ear: short spoken sentences, with commas where a speaker would naturally pause for breath, and now and then a \"…\" for a thoughtful hesitation. Natural interjections and fillers (Korean examples: \"아\", \"음\", \"그쵸\", \"와\") are welcome once in a while.");
+  out.push(expressionRule_(ep.tone));
   out.push(research.length
     ? "- Use the background research when it helps, accurately and in your own words. Beyond it, never invent specific statistics, quotes or sources. Do not repeat points already made; keep moving forward along the outline."
     : "- Never invent specific statistics, quotes or sources. Do not repeat points already made; keep moving forward along the outline.");
@@ -1878,6 +1962,18 @@ function buildSystemBrief_(ep) {
   out.push("# OUTPUT");
   out.push("Unless the final instruction gives another format, return JSON only: \"text\" = the spoken line; \"next_speaker\" = the number (#) of who should speak next, never yourself, usually the person you just addressed by name.");
   return out.join("\n");
+}
+
+/**
+ * 표현 태그 규칙 (TTS가 실제 웃음·한숨·숨소리로 연기). 톤마다 빈도를 다르게 — 회차 내내 같은 문자열(캐시 유지).
+ */
+function expressionRule_(tone) {
+  if (tone === "news") {
+    return "- Expression tags <laugh>, <sigh>, <breath> are performed by the voice engine; this is a news briefing, so use them only rarely (a brief <laugh> at a genuinely light moment).";
+  }
+  var freq = { playful: "about one line in three", friendly: "about one line in four", interview: "about one line in five", debate: "about one line in six" }[tone] || "about one line in four";
+  return "- React like real people with the expression tags the voice engine performs as sounds: <laugh> when something is genuinely funny, warm or surprising (" + freq +
+    " overall, never forced), <sigh> for sympathy, relief or mock frustration, and <breath> before a long or emotional point, now and then. Put the tag exactly where the sound happens, usually at the start of a reaction (Korean example: \"<laugh> 아, 그거 완전 제 얘기네요.\"). At most one tag per line.";
 }
 
 function buildTranscriptBlocks_(ep, lines) {
