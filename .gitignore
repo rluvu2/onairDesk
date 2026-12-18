@@ -1,0 +1,14 @@
+# 로컬 전용 비밀 파일 (절대 커밋 금지)
+*.local.*
+.local/
+.env
+.env.*
+
+# 프로젝트 명세 (로컬 전용, 업로드 안 함)
+claude.md
+CLAUDE.md
+
+# 도구/OS
+node_modules/
+.DS_Store
+Thumbs.db
