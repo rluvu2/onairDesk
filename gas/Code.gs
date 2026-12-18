@@ -14,7 +14,7 @@
 
 // ───────────────────────────── 상수 ─────────────────────────────
 
-var VERSION = "1.3.0";
+var VERSION = "1.4.1";
 var SERVICE_NAME = "onair-desk";
 
 var ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
@@ -67,6 +67,9 @@ var MAX_MINUTES = 300;      // 기술적 한도: 광고 편성 JSON이 시트 �
 var DEFAULT_MINUTES = 20;
 var MIN_TURNS = 8;
 var MAX_OUTLINE = 30;
+// 주제 추천 (actionSuggest_): 최대 개수와 기본 기준(Settings.suggestThreshold)
+var SUGGEST_MAX = 5;
+var SUGGEST_DEFAULT_THRESHOLD = 0.8;
 // 이름을 비운 화자에게 디렉터가 지어 주는 이름의 최대 글자 수 (자동 작명이 실패하면 아래 목록에서 고름)
 var AUTO_NAME_MAX = 12;
 var FALLBACK_NAMES = {
@@ -123,7 +126,9 @@ var SETTINGS_DEFAULTS = [
   { key: "adsEnabled", value: true, description: "광고 편성 사용 (TRUE/FALSE)" },
   { key: "adBreaks", value: "auto", description: "광고 브레이크 수 (auto = 10분마다 1회 이상·최소 1회 / 숫자 = 회차당 횟수 / 0 = 광고 없음)" },
   { key: "reuseEnabled", value: true, description: "비슷한 기존 회차 재사용 (TRUE/FALSE)" },
-  { key: "reuseThreshold", value: 0.85, description: "주제 유사도 자동 매칭 기준 (0~1, 높을수록 엄격). 이보다 낮은 후보는 판정 호출로 확인" }
+  { key: "reuseThreshold", value: 0.85, description: "주제 유사도 자동 매칭 기준 (0~1, 높을수록 엄격). 이보다 낮은 후보는 판정 호출로 확인" },
+  { key: "suggestEnabled", value: true, description: "주제 단계에서 비슷한 완성 회차를 먼저 추천 (TRUE/FALSE)" },
+  { key: "suggestThreshold", value: SUGGEST_DEFAULT_THRESHOLD, description: "추천 기준 (0~1, 높을수록 엄격). 대상·관점이 같은 주제만 추천되도록 보수적으로 둔 값" }
 ];
 
 var SCHEMAS_ = {
@@ -212,6 +217,7 @@ function handleRequest_(body) {
       finish: actionFinish_,
       list: actionList_,
       load: actionLoad_,
+      suggest: actionSuggest_,
       importEpisodes: actionImportEpisodes_
     };
     if (!Object.prototype.hasOwnProperty.call(handlers, action)) {
@@ -404,6 +410,11 @@ function sanitizeSettings_(raw) {
 
   var th = numOrNull_(raw.reuseThreshold);
   s.reuseThreshold = th === null ? 0.85 : Math.round(clamp_(th, 0, 1) * 1000) / 1000;
+
+  s.suggestEnabled = parseBool_(raw.suggestEnabled, true);
+
+  var sth = numOrNull_(raw.suggestThreshold);
+  s.suggestThreshold = sth === null ? SUGGEST_DEFAULT_THRESHOLD : Math.round(clamp_(sth, 0, 1) * 1000) / 1000;
   return s;
 }
 
@@ -478,6 +489,51 @@ function actionLoad_(p) {
   var ep = getEpisode_(id);
   var lines = loadLines_(id);
   return { episode: ep, lines: lines };
+}
+
+/**
+ * 주제 추천 (① 주제 단계): 사용자가 적은 주제와 사실상 같은 주제의 완성 회차를 찾는다.
+ * 대상: 상태 complete, 줄 2개 이상, 현재 Settings.language와 같은 언어. 인원·역할·길이는 보지 않는다(들어 보기 추천).
+ * 응답에는 제목·주제·길이만 담는다(출연진 정보 없음).
+ */
+function actionSuggest_(p) {
+  var topic = oneLine_(p.topic);
+  var len = Array.from(topic).length;
+  if (len < 1) throw appError_("BAD_REQUEST", "주제를 입력하세요.");
+  if (len > 500) throw appError_("BAD_REQUEST", "주제는 500자 이하로 입력하세요.");
+  var limit = numOrNull_(p.limit);
+  limit = limit === null ? 3 : Math.round(clamp_(limit, 1, SUGGEST_MAX));
+  var settings = getSettings_();
+  var out = { enabled: settings.suggestEnabled, threshold: settings.suggestThreshold, matches: [] };
+  if (!settings.suggestEnabled) return out;
+
+  var all = readAllEpisodes_();
+  var docs = [];
+  for (var i = 0; i < all.length; i++) {
+    var ep = all[i];
+    if (ep.status !== "complete" || ep.lineCount < 2) continue;
+    if (ep.language !== settings.language) continue;
+    if (!oneLine_(ep.topic)) continue;
+    docs.push({ ep: ep, topic: ep.topic, createdMs: Date.parse(ep.createdAt) || 0 });
+  }
+  out.matches = suggestRank_(topic, docs, settings.suggestThreshold, limit).map(function (r) {
+    var e = r.doc.ep;
+    return {
+      episodeId: e.id,
+      title: e.title,
+      topic: e.topic,
+      minutes: episodeMinutes_(e),
+      score: Math.round(r.score * 1000) / 1000
+    };
+  });
+  return out;
+}
+
+/** 회차의 대략적인 길이(분): 대화 턴 × SEC_PER_TURN + 브레이크 × SEC_PER_BREAK (1.7과 같은 기준) */
+function episodeMinutes_(ep) {
+  var breaks = Array.isArray(ep.adPlan) ? ep.adPlan.length : 0;
+  var sec = (Number(ep.targetTurns) || 0) * SEC_PER_TURN + breaks * SEC_PER_BREAK;
+  return Math.max(1, Math.round(sec / 60));
 }
 
 // ───────────────────────────── 시드 회차 일괄 등록 (1.6) ─────────────────────────────
@@ -713,9 +769,9 @@ function actionStart_(p) {
   if (breakCount > 0 && !hasEligibleAds_()) breakCount = 0;
   var targetTurns = turnsForMinutes_(minutes, breakCount);
 
-  // 1) 유사 회차 재사용 (1.5)
+  // 1) 유사 회차 재사용 (1.5) — 사용자가 추천을 마다하고 새로 만들기를 고르면 brief.reuse = false
   var judgeUsage = null, judgeStop = "";
-  if (settings.reuseEnabled) {
+  if (settings.reuseEnabled && brief.reuse !== false) {
     var m = null;
     try {
       m = findReuseMatch_(brief, settings, targetTurns);
@@ -859,7 +915,8 @@ function validateBrief_(brief, opts) {
     }
     minutes = mv;
   }
-  return { topic: topic, speakers: speakers, minutes: minutes };
+  // reuse: false → 비슷한 회차 재사용을 건너뛰고 새로 생성 (추천을 보고 [새로 만들기]를 고른 경우)
+  return { topic: topic, speakers: speakers, minutes: minutes, reuse: brief.reuse !== false };
 }
 
 /**
@@ -1309,6 +1366,131 @@ function dice_(a, b) {
   var inter = 0;
   B.forEach(function (g) { if (cnt[g] > 0) { cnt[g]--; inter++; } });
   return (2 * inter) / (A.length + B.length);
+}
+
+// ───────────────────────────── 주제 추천 유사도 ─────────────────────────────
+// 틀이 같은 주제("트로트가/케이팝이 세계를 사로잡은 비결", "번개는/지도는 어떻게 만들어질까")를
+// 같은 주제로 오인하지 않도록 보수적으로 잰다.
+// - 단어마다 끝의 조사·어미 하나를 떼고(남는 말이 2자 이상일 때), 군말("대해서", "정말" 등)은 뺀다.
+// - 특징: 단어 안의 음절 바이그램(한 글자 단어는 그 글자). 단어 경계를 넘는 바이그램은 쓰지 않는다.
+//   라틴 문자 등은 단어 자체.
+// - 단어 하나의 비중 = 그 단어 특징 가중치의 평균 → 긴 틀 문구("만들어질까")가 짧은 대상("번개")을 누르지 않는다.
+// - 가중치 = IDF^3 (후보 주제 전체 기준) → 여러 주제에 흔한 말은 가볍고 드문 말(대상)은 무겁다.
+// - 점수 = 질의 포괄도^0.75 × 후보 포괄도^0.25 (포괄도 = 공유 비중 ÷ 자기 비중)
+//   → 질의의 대상이 후보에 없으면 크게 깎이고, 후보가 질의보다 훨씬 넓거나 다른 내용을 담아도 깎인다.
+// - 공유 특징 중 드문 것(소수의 주제에만 있는 것)이 하나도 없으면 추천하지 않는다. 같은 문장(정규화 후)은 1점.
+
+var SUGGEST_IDF_POWER = 3;
+var SUGGEST_KO_ENDINGS_ = ["에서는", "으로는", "이라는", "에게는", "에서", "으로", "에게", "에는", "에도", "로는", "까지", "부터",
+  "처럼", "보다", "이란", "라는", "은", "는", "이", "가", "을", "를", "의", "에", "엔", "로", "와", "과", "도", "만", "요"];
+// 주제의 대상·관점과 상관없는 군말 (조사·어미를 뗀 뒤 비교)
+var SUGGEST_KO_FILLERS_ = {
+  "대해서": 1, "대하여": 1, "대해": 1, "대한": 1, "관한": 1, "관해서": 1, "관하여": 1, "관해": 1,
+  "말해줘": 1, "알려줘": 1, "설명해줘": 1, "이야기": 1, "얘기": 1, "알아보기": 1, "알아보자": 1,
+  "정말": 1, "진짜": 1, "과연": 1, "우리": 1
+};
+var SUGGEST_STOPWORDS_ = {
+  the: 1, an: 1, of: 1, to: 1, in: 1, on: 1, at: 1, and: 1, or: 1, is: 1, are: 1, be: 1, for: 1, with: 1,
+  how: 1, why: 1, what: 1, do: 1, does: 1, can: 1, it: 1, its: 1, we: 1, you: 1, our: 1, your: 1, about: 1, really: 1
+};
+
+function stripKoEnding_(chars) {
+  var w = chars.join("");
+  for (var i = 0; i < SUGGEST_KO_ENDINGS_.length; i++) {
+    var e = SUGGEST_KO_ENDINGS_[i];
+    if (chars.length - e.length >= 2 && w.slice(-e.length) === e) return chars.slice(0, chars.length - e.length);
+  }
+  return chars;
+}
+
+/** 주제 → 단어별 특징 묶음 [[특징, …], …] (한 주제 안에서 같은 특징은 처음 나온 단어에만) */
+function suggestWords_(text) {
+  var t = String(text === null || text === undefined ? "" : text);
+  try { t = t.normalize("NFKC"); } catch (e) { /* 정규화 미지원 시 원문 사용 */ }
+  var words = t.toLowerCase().split(nonAlnumRe_());
+  var seen = Object.create(null);
+  var out = [];
+  for (var i = 0; i < words.length; i++) {
+    var w = words[i];
+    if (!w) continue;
+    var ch = Array.from(w);
+    var feats = [];
+    if (/[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(w)) {
+      if (/[\uAC00-\uD7AF]$/.test(w)) ch = stripKoEnding_(ch);
+      if (SUGGEST_KO_FILLERS_[ch.join("")]) continue;
+      if (ch.length === 1) feats.push(ch[0]);
+      for (var j = 0; j + 1 < ch.length; j++) feats.push(ch[j] + ch[j + 1]);
+    } else if (ch.length >= 2 && !SUGGEST_STOPWORDS_[w]) {
+      feats.push("w:" + w);
+    }
+    var uniq = [];
+    for (var k = 0; k < feats.length; k++) {
+      if (!seen[feats[k]]) { seen[feats[k]] = true; uniq.push(feats[k]); }
+    }
+    if (uniq.length) out.push(uniq);
+  }
+  return out;
+}
+
+/**
+ * docs: [{ topic, createdMs, ... }] → [{ doc, score }] (점수 높은 순, 동점은 최신 회차 먼저, 같은 주제 문장은 하나만)
+ */
+function suggestRank_(query, docs, threshold, limit) {
+  var qWords = suggestWords_(query);
+  if (!qWords.length || !docs || !docs.length) return [];
+  var dWords = docs.map(function (d) { return suggestWords_(d.topic); });
+  var df = Object.create(null);
+  dWords.forEach(function (ws) {
+    ws.forEach(function (fs) { fs.forEach(function (f) { df[f] = (df[f] || 0) + 1; }); });
+  });
+  var N = docs.length;
+  var rareDf = Math.max(2, Math.ceil(N * 0.02));
+  function weight(f) {
+    return Math.pow(Math.log((N + 1) / ((df[f] || 0) + 1)) + 1, SUGGEST_IDF_POWER);
+  }
+  // 특징 → 비중 (단어 하나의 비중 = 그 단어 특징 가중치의 평균)
+  function shares(ws) {
+    var m = Object.create(null), sum = 0;
+    ws.forEach(function (fs) {
+      fs.forEach(function (f) {
+        var v = weight(f) / fs.length;
+        m[f] = (m[f] || 0) + v;
+        sum += v;
+      });
+    });
+    return { m: m, sum: sum };
+  }
+  var q = shares(qWords);
+  var qNorm = normalizeTopic_(query);
+
+  var scored = [];
+  for (var i = 0; i < docs.length; i++) {
+    var score = 0;
+    if (normalizeTopic_(docs[i].topic) === qNorm) {
+      score = 1;
+    } else {
+      var d = shares(dWords[i]);
+      var sq = 0, sd = 0, rare = false;
+      for (var f in d.m) {
+        if (q.m[f] === undefined) continue;
+        sq += q.m[f];
+        sd += d.m[f];
+        if ((df[f] || 0) <= rareDf) rare = true;
+      }
+      if (sq > 0 && rare && d.sum > 0) score = Math.pow(sq / q.sum, 0.75) * Math.pow(sd / d.sum, 0.25);
+    }
+    if (score > 0 && score >= threshold - 1e-9) scored.push({ doc: docs[i], score: score });
+  }
+  scored.sort(function (a, b) { return (b.score - a.score) || ((b.doc.createdMs || 0) - (a.doc.createdMs || 0)); });
+  var out = [];
+  var seenTopic = Object.create(null);
+  for (var k = 0; k < scored.length && out.length < limit; k++) {
+    var key = normalizeTopic_(scored[k].doc.topic);
+    if (seenTopic[key]) continue;
+    seenTopic[key] = true;
+    out.push(scored[k]);
+  }
+  return out;
 }
 
 // ───────────────────────────── turn ─────────────────────────────
