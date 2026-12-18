@@ -14,7 +14,7 @@
 
 // ───────────────────────────── 상수 ─────────────────────────────
 
-var VERSION = "1.2.0";
+var VERSION = "1.3.0";
 var SERVICE_NAME = "onair-desk";
 
 var ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
@@ -58,6 +58,15 @@ var VOICES = ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"];
 // 출연 인원 (brief, importEpisodes 공통)
 var MIN_SPEAKERS = 2;
 var MAX_SPEAKERS = 6;
+// 방송 길이 (1.7): 사용자가 분 단위로 입력 → 광고 브레이크 수·대화 턴 수로 환산
+var SEC_PER_TURN = 17;      // 대화 한 턴 평균 재생 길이(초) — 실측: 한국어 약 120자, 속도 0.95, 문장 쉼·턴 간격 포함
+var SEC_PER_BREAK = 56;     // 광고 브레이크 1회 평균 길이(초) — 브레이크 멘트 + 짧은·긴 스폿
+var AD_EVERY_MINUTES = 10;  // 광고는 회차마다 1회 이상, 방송 10분마다 1회 이상
+var MIN_MINUTES = 3;
+var MAX_MINUTES = 300;      // 기술적 한도: 광고 편성 JSON이 시트 셀 한도(5만 자)를 넘지 않게
+var DEFAULT_MINUTES = 20;
+var MIN_TURNS = 8;
+var MAX_OUTLINE = 30;
 // 이름을 비운 화자에게 디렉터가 지어 주는 이름의 최대 글자 수 (자동 작명이 실패하면 아래 목록에서 고름)
 var AUTO_NAME_MAX = 12;
 var FALLBACK_NAMES = {
@@ -105,14 +114,14 @@ var TONES = {
 var SETTINGS_DEFAULTS = [
   { key: "language", value: "ko", description: "방송 언어 코드 (en, ko, ja, de, fr, es 등 31종)" },
   { key: "tone", value: "friendly", description: "톤: friendly / debate / playful / interview / news" },
-  { key: "targetTurns", value: 28, description: "대화 턴 수 (8~80)" },
+  { key: "defaultMinutes", value: 20, description: "방송 길이 기본값(분, 3~300) — 프론트 입력칸의 처음 값. 프론트가 길이를 보내지 않을 때도 사용" },
   { key: "webSearch", value: true, description: "기획 단계에서 웹 검색으로 주제 사실 확인 → 모든 화자가 참고 (TRUE/FALSE)" },
   { key: "ttsSpeed", value: 0.95, description: "TTS 속도 (0.85~1.35, 기본 0.95; 낮을수록 천천히)" },
   { key: "ttsSteps", value: "auto", description: "TTS 품질 스텝 (auto / 5 / 8 / 12)" },
   { key: "overlapMs", value: 120, description: "화자 교대 겹침 ms (0~400)" },
   { key: "prefillSeconds", value: 210, description: "첫 구간 일괄 생성 길이(초, 0~300; 0이면 끔). 출연진 중 최고 수준 모델이 이만큼을 한 번에 만든 뒤 재생 시작" },
   { key: "adsEnabled", value: true, description: "광고 편성 사용 (TRUE/FALSE)" },
-  { key: "adBreaks", value: "auto", description: "광고 브레이크 수 (auto 또는 0~3)" },
+  { key: "adBreaks", value: "auto", description: "광고 브레이크 수 (auto = 10분마다 1회 이상·최소 1회 / 숫자 = 회차당 횟수 / 0 = 광고 없음)" },
   { key: "reuseEnabled", value: true, description: "비슷한 기존 회차 재사용 (TRUE/FALSE)" },
   { key: "reuseThreshold", value: 0.85, description: "주제 유사도 자동 매칭 기준 (0~1, 높을수록 엄격). 이보다 낮은 후보는 판정 호출로 확인" }
 ];
@@ -364,8 +373,8 @@ function sanitizeSettings_(raw) {
   var tone = String(raw.tone === undefined ? "" : raw.tone).trim().toLowerCase();
   s.tone = Object.prototype.hasOwnProperty.call(TONES, tone) ? tone : "friendly";
 
-  var tt = numOrNull_(raw.targetTurns);
-  s.targetTurns = tt === null ? 28 : Math.round(clamp_(tt, 8, 80));
+  var dm = numOrNull_(raw.defaultMinutes);
+  s.defaultMinutes = dm === null ? DEFAULT_MINUTES : Math.round(clamp_(dm, MIN_MINUTES, MAX_MINUTES));
 
   var sp = numOrNull_(raw.ttsSpeed);
   s.ttsSpeed = sp === null ? 0.95 : Math.round(clamp_(sp, 0.85, 1.35) * 100) / 100;
@@ -388,7 +397,7 @@ function sanitizeSettings_(raw) {
   var abRaw = String(raw.adBreaks === undefined ? "" : raw.adBreaks).trim().toLowerCase();
   var abNum = numOrNull_(raw.adBreaks);
   if (abRaw === "auto" || abRaw === "자동" || abRaw === "") s.adBreaks = "auto";
-  else if (abNum !== null && abNum === Math.floor(abNum) && abNum >= 0 && abNum <= 3) s.adBreaks = abNum;
+  else if (abNum !== null && abNum === Math.floor(abNum) && abNum >= 0 && abNum <= 99) s.adBreaks = abNum;
   else s.adBreaks = "auto";
 
   s.reuseEnabled = parseBool_(raw.reuseEnabled, true);
@@ -425,6 +434,7 @@ function actionPing_() {
 }
 
 function actionConfig_() {
+  var settings = getSettings_();
   return {
     models: {
       top: getModelConfig_("top"),
@@ -433,7 +443,15 @@ function actionConfig_() {
       low: getModelConfig_("low"),
       director: getModelConfig_("director")
     },
-    settings: getSettings_()
+    settings: settings,
+    length: {
+      defaultMinutes: settings.defaultMinutes,
+      minMinutes: MIN_MINUTES,
+      maxMinutes: MAX_MINUTES,
+      secPerTurn: SEC_PER_TURN,
+      secPerBreak: SEC_PER_BREAK,
+      adEveryMinutes: AD_EVERY_MINUTES
+    }
   };
 }
 
@@ -465,7 +483,12 @@ function actionLoad_(p) {
 // ───────────────────────────── 시드 회차 일괄 등록 (1.6) ─────────────────────────────
 
 var IMPORT_MAX_EPISODES = 25;
-var AD_SLOTS = ["early", "mid", "late"];
+var LEGACY_AD_SLOTS = ["early", "mid", "late"];
+
+// 브레이크 id: 새 회차는 b1, b2, … / 예전 회차는 early·mid·late
+function isValidAdSlot_(slot) {
+  return typeof slot === "string" && (LEGACY_AD_SLOTS.indexOf(slot) >= 0 || /^b[1-9][0-9]{0,2}$/.test(slot));
+}
 
 function actionImportEpisodes_(p) {
   var list = p.episodes;
@@ -556,25 +579,27 @@ function validateImportItem_(item) {
   var tone = String(e.tone || "").trim();
   if (!Object.prototype.hasOwnProperty.call(TONES, tone)) throw bad("tone이 올바르지 않습니다.");
   var T = toIntOrNull_(e.targetTurns);
-  if (T === null || T < 8 || T > 80) throw bad("targetTurns는 8~80이어야 합니다.");
+  if (T === null || T < 8 || T > 400) throw bad("targetTurns는 8~400이어야 합니다.");
   var brief = validateBrief_({ topic: e.topic, speakers: e.speakers });
   var n = brief.speakers.length;
   var hostIndex = toIntOrNull_(e.hostIndex);
   if (hostIndex === null || hostIndex < 0 || hostIndex >= n) throw bad("hostIndex가 범위를 벗어났습니다.");
   var title = oneLine_(e.title);
   if (len(title) < 1 || len(title) > 200) throw bad("title은 1~200자여야 합니다.");
-  if (!Array.isArray(e.outline) || e.outline.length > 10) throw bad("outline은 10개 이하 문자열 배열이어야 합니다.");
+  if (!Array.isArray(e.outline) || e.outline.length > 40) throw bad("outline은 40개 이하 문자열 배열이어야 합니다.");
   var outline = e.outline.map(function (x) {
     var s = oneLine_(x);
     if (len(s) > 200) throw bad("outline 항목이 200자를 넘습니다.");
     return s;
   });
   var adPlan = e.adPlan === undefined || e.adPlan === null ? [] : e.adPlan;
-  if (!Array.isArray(adPlan) || adPlan.length > 3) throw bad("adPlan은 3개 이하 배열이어야 합니다.");
+  if (!Array.isArray(adPlan) || adPlan.length > 40) throw bad("adPlan은 40개 이하 배열이어야 합니다.");
+  var seenSlots = {};
   adPlan.forEach(function (b) {
-    if (!b || typeof b !== "object" || AD_SLOTS.indexOf(b.slot) < 0) throw bad("adPlan의 slot이 올바르지 않습니다.");
+    if (!b || typeof b !== "object" || !isValidAdSlot_(b.slot) || seenSlots[b.slot]) throw bad("adPlan의 slot이 올바르지 않습니다.");
+    seenSlots[b.slot] = true;
   });
-  if (JSON.stringify(adPlan).length > 20000) throw bad("adPlan이 너무 큽니다.");
+  if (JSON.stringify(adPlan).length > 45000) throw bad("adPlan이 너무 큽니다.");
   var research = e.research === undefined || e.research === null ? [] : e.research;
   if (!Array.isArray(research) || research.length > 10) throw bad("research는 10개 이하 문자열 배열이어야 합니다.");
   research = research.map(function (x) {
@@ -607,7 +632,7 @@ function validateImportItem_(item) {
     var voice = String(ln.voice || "").trim().toUpperCase();
     if (voice && VOICES.indexOf(voice) < 0) throw bad(at + ".voice가 올바르지 않습니다.");
     var adSlot = String(ln.adSlot || "").trim();
-    if (adSlot && AD_SLOTS.indexOf(adSlot) < 0) throw bad(at + ".adSlot이 올바르지 않습니다.");
+    if (adSlot && !isValidAdSlot_(adSlot)) throw bad(at + ".adSlot이 올바르지 않습니다.");
     var level = String(ln.level || "").trim();
     if (level && LEVELS.indexOf(level) < 0) throw bad(at + ".level이 올바르지 않습니다.");
     var adId = oneLine_(ln.adId);
@@ -682,13 +707,18 @@ function actionStart_(p) {
   var brief = validateBrief_(p.brief, { allowEmptyNames: true });
   var settings = getSettings_();
   var hostIndex = resolveHostIndex_(brief.speakers);
+  // 방송 길이(분) → 광고 브레이크 수 → 대화 턴 수 (1.7). 내보낼 광고가 없으면 그 시간도 대화로.
+  var minutes = brief.minutes || settings.defaultMinutes;
+  var breakCount = adBreakCountFor_(minutes, settings);
+  if (breakCount > 0 && !hasEligibleAds_()) breakCount = 0;
+  var targetTurns = turnsForMinutes_(minutes, breakCount);
 
   // 1) 유사 회차 재사용 (1.5)
   var judgeUsage = null, judgeStop = "";
   if (settings.reuseEnabled) {
     var m = null;
     try {
-      m = findReuseMatch_(brief, settings);
+      m = findReuseMatch_(brief, settings, targetTurns);
     } catch (err) {
       console.warn("재사용 검색 실패: " + (err && err.message ? err.message : err));
       m = null;
@@ -720,8 +750,8 @@ function actionStart_(p) {
     topic: brief.topic,
     language: settings.language,
     tone: settings.tone,
-    targetTurns: settings.targetTurns,
-    plannedLines: settings.targetTurns,
+    targetTurns: targetTurns,
+    plannedLines: targetTurns,
     hostIndex: hostIndex,
     speakers: brief.speakers,
     outline: [],
@@ -761,7 +791,7 @@ function actionStart_(p) {
   var finalEp = withLock_(function () {
     var adPlan = [];
     try {
-      adPlan = planAds_(settings.targetTurns, settings, hostVoice);
+      adPlan = planAds_(targetTurns, settings, hostVoice, breakCount);
     } catch (errAds) {
       console.warn("광고 편성 실패(광고 없이 진행): " + (errAds && errAds.message ? errAds.message : errAds));
       adPlan = [];
@@ -820,7 +850,16 @@ function validateBrief_(brief, opts) {
     if (VOICES.indexOf(voice) < 0) throw appError_("BAD_REQUEST", "화자 #" + (i + 1) + " 보이스가 올바르지 않습니다.");
     return { name: name, role: role, persona: persona, level: level, voice: voice };
   });
-  return { topic: topic, speakers: speakers };
+  // 방송 길이(분, 선택): 없으면 Settings.defaultMinutes
+  var minutes = null;
+  if (brief.minutes !== undefined && brief.minutes !== null && brief.minutes !== "") {
+    var mv = Math.round(Number(brief.minutes));
+    if (!isFinite(mv) || mv < MIN_MINUTES || mv > MAX_MINUTES) {
+      throw appError_("BAD_REQUEST", "방송 길이는 " + MIN_MINUTES + "~" + MAX_MINUTES + "분이어야 합니다.");
+    }
+    minutes = mv;
+  }
+  return { topic: topic, speakers: speakers, minutes: minutes };
 }
 
 /**
@@ -839,6 +878,44 @@ function resolveHostIndex_(speakers) {
   }
   for (i = 0; i < compact.length; i++) if (compact[i].indexOf("진행") >= 0) return i;
   return 0;
+}
+
+/** 광고 브레이크 수 (1.4): auto = 10분마다 1회 이상(최소 1회), 숫자 = 회차당 횟수, 0 = 없음 */
+function adBreakCountFor_(minutes, settings) {
+  if (!settings.adsEnabled) return 0;
+  if (settings.adBreaks === "auto") return Math.max(1, Math.ceil(Number(minutes) / AD_EVERY_MINUTES - 1e-9));
+  return Math.max(0, Math.round(Number(settings.adBreaks) || 0));
+}
+
+/** 방송 길이(분)와 광고 브레이크 수 → 대화 턴 수 (1.7) */
+function turnsForMinutes_(minutes, breakCount) {
+  var talkSec = Number(minutes) * 60 - (Number(breakCount) || 0) * SEC_PER_BREAK;
+  return Math.max(MIN_TURNS, Math.round(talkSec / SEC_PER_TURN));
+}
+
+/** 내보낼 수 있는 광고 스폿이 하나라도 있는지 (읽기 전용 — 락 밖에서 호출 가능) */
+function hasEligibleAds_() {
+  try {
+    var today = todayStr_();
+    return readAds_(false).some(function (s) {
+      if (!s.enabled || !s.script || !cleanLine_(s.script, 600, "")) return false;
+      if (s.startDate && today < s.startDate) return false;
+      if (s.endDate && today > s.endDate) return false;
+      return true;
+    });
+  } catch (err) {
+    return true; // 확인 실패 → 광고가 있다고 보고 길이를 계산
+  }
+}
+
+/** 아웃라인 비트 수: 길수록 많이 (1.3) */
+function outlineCountFor_(T) {
+  return Math.max(4, Math.min(MAX_OUTLINE, Math.round((Number(T) - 4) / 8)));
+}
+
+function outlineRange_(T) {
+  var n = outlineCountFor_(T);
+  return n <= 4 ? "4 to 6" : (n - 1) + " to " + Math.min(MAX_OUTLINE, n + 1);
 }
 
 function computePlannedLines_(targetTurns, adPlan) {
@@ -952,7 +1029,8 @@ function callDirector_(ep, useSearch) {
     "",
     "Return JSON with:",
     "- \"title\": a short, catchy episode title (at most 40 characters), without quotes or emoji.",
-    "- \"outline\": 4 to 6 discussion points in order, each a short phrase (at most 60 characters), covering the discussion between the opening and the wrap-up. No numbering, no markdown.",
+    "- \"outline\": " + outlineRange_(ep.targetTurns) + " discussion points in order, each a short phrase (at most 60 characters), covering the discussion between the opening and the wrap-up. No numbering, no markdown." +
+      (ep.targetTurns > 64 ? " This is a long episode: make every point clearly distinct so the conversation keeps moving to fresh ground instead of circling back." : ""),
     useSearch
       ? "- \"facts\": 5 to 8 short background facts from your research that the cast can rely on during the show, each one sentence of at most 120 characters. Only facts supported by the search results. Write numbers, dates and units the way they are spoken in " + lang + " (Korean examples: \"이천이십육 년\", \"삼십 퍼센트\"). You may name the source organization inside the sentence, but no URLs, parentheses or markdown."
       : "- \"facts\": an empty array.",
@@ -978,7 +1056,7 @@ function callDirector_(ep, useSearch) {
   if (Array.isArray(data.outline)) {
     outline = data.outline.map(function (x) {
       return cleanLine_(String(x === null || x === undefined ? "" : x).replace(/^\s*(\d+[.)]|[-•·])\s*/, ""), 120, "");
-    }).filter(function (x) { return !!x; }).slice(0, 6);
+    }).filter(function (x) { return !!x; }).slice(0, MAX_OUTLINE);
   }
   if (!outline.length) outline = [Array.from(ep.topic).slice(0, 120).join("")];
   var facts = [];
@@ -993,7 +1071,7 @@ function callDirector_(ep, useSearch) {
 
 // ───────────────────────────── 재사용 (1.5) ─────────────────────────────
 
-function findReuseMatch_(brief, settings) {
+function findReuseMatch_(brief, settings, targetTurns) {
   var all = readAllEpisodes_();
   var n = brief.speakers.length;
   var key = rolesKey_(brief.speakers);
@@ -1005,6 +1083,8 @@ function findReuseMatch_(brief, settings) {
     if (ep.language !== settings.language) continue;
     if (!Array.isArray(ep.speakers) || ep.speakers.length !== n) continue;
     if (rolesKey_(ep.speakers) !== key) continue;
+    // 비슷한 길이만 (사용자가 고른 길이와 동떨어진 회차는 재사용하지 않음)
+    if (targetTurns && Math.abs((Number(ep.targetTurns) || 0) - targetTurns) > Math.max(4, targetTurns * 0.25)) continue;
     cands.push({
       id: ep.id,
       title: ep.title,
@@ -2303,23 +2383,23 @@ function buildAdState_(language) {
   return { spots: spots, used: {}, clock: Date.now() };
 }
 
-/** 회차 광고 편성 (락 안에서 호출) */
-function planAds_(T, settings, hostVoice) {
+/**
+ * 회차 광고 편성 (락 안에서 호출). count = 브레이크 수(생략하면 턴 수로 추정한 길이로 계산).
+ * k번째 브레이크는 대화 round(T·k/(B+1))턴 뒤 → 대화 구간을 고르게 나눠 광고 간격이 10분을 넘지 않게.
+ */
+function planAds_(T, settings, hostVoice, count) {
   if (!settings.adsEnabled) return [];
-  var count = settings.adBreaks === "auto" ? (T <= 36 ? 1 : (T <= 64 ? 2 : 3)) : Number(settings.adBreaks);
+  if (count === undefined || count === null) count = adBreakCountFor_(Math.round((T * SEC_PER_TURN) / 60), settings);
   if (!count || count <= 0) return [];
-  var names = count === 1 ? ["mid"] : (count === 2 ? ["early", "mid"] : ["early", "mid", "late"]);
-  var pos = { early: 2, mid: Math.floor(T / 2), late: T - 3 };
 
   var slots = [];
   var prev = 0;
-  names.forEach(function (name) {
-    var at = pos[name];
-    if (at < 1 || at > T - 1) return;
-    if (slots.length && at <= prev) return; // 위치가 겹치면 뒤 브레이크 생략
-    slots.push({ slot: name, afterTalk: at });
+  for (var k = 1; k <= count; k++) {
+    var at = Math.max(2, Math.min(T - 3, Math.round((T * k) / (count + 1))));
+    if (at <= prev) continue; // 위치가 같거나 앞서면 그 브레이크는 생략
+    slots.push({ slot: "b" + (slots.length + 1), afterTalk: at });
     prev = at;
-  });
+  }
   if (!slots.length) return [];
 
   var state = buildAdState_(settings.language);
