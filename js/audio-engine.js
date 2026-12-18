@@ -2,10 +2,17 @@
 // 신호 흐름: source → gain → panner → analyser → master gain → compressor → destination
 // 광고(speakerIndex -1)는 센터에 고정된 AUX 채널로 라우팅한다.
 
-export const DEFAULT_PANS = { 1: [0], 2: [-0.35, 0.35], 3: [-0.5, 0, 0.5], 4: [-0.6, -0.2, 0.2, 0.6] };
+export const DEFAULT_PANS = {
+  1: [0],
+  2: [-0.35, 0.35],
+  3: [-0.5, 0, 0.5],
+  4: [-0.6, -0.2, 0.2, 0.6],
+  5: [-0.6, -0.3, 0, 0.3, 0.6],
+  6: [-0.65, -0.39, -0.13, 0.13, 0.39, 0.65],
+};
 
 // ---- 타이밍 상수 ----
-const TURN_GAP = 0.2;           // 줄 사이 기본 간격(초)
+const TURN_GAP = 0.45;          // 줄 사이 기본 간격(초) — 사람이 말을 받는 호흡 (화자 교대면 overlap만큼 당김)
 const START_LEAD = 0.08;        // 큐가 비어 있을 때 첫 클립 시작 여유(초)
 const MIN_LEAD = 0.06;          // 예약 시 현재 시각 대비 최소 여유(초)
 const TICK_MS = 40;             // linestart/lineend 판정 틱 간격(ms)
@@ -199,21 +206,136 @@ export class AudioEngine extends EventTarget {
     this._pendingDrain = false;
 
     this._levelState = { master: 0, aux: 0, channels: [] };
+
+    // 출력 경로: "direct"(AudioContext.destination) 또는 "element"(MediaStream → 숨은 <audio>, 모바일용)
+    this._outputPref = "direct";
+    this._outputMode = "direct";
+    this._streamDest = null;
+    this._outEl = null;
   }
 
   // ===================== 컨텍스트 =====================
 
   /** AudioContext 생성/resume (사용자 제스처에서 호출) */
   async unlock() {
+    // iOS 사파리 등: 재생용 오디오 세션을 요청하면 무음 스위치를 켜도 소리가 난다 (지원 브라우저만)
+    try {
+      const nav = globalThis.navigator;
+      if (nav && nav.audioSession && nav.audioSession.type !== "playback") nav.audioSession.type = "playback";
+    } catch (_) { /* 미지원 */ }
     const ctx = this._ensureContext();
-    if (this._state !== "paused" && ctx.state === "suspended") {
+    // <audio> 출력은 사용자 제스처 안에서 바로 재생을 시작해야 하므로 await보다 먼저 호출한다
+    const elementPlay = this._state !== "paused" ? this._playOutputElement() : null;
+    if (this._state !== "paused" && ctx.state !== "running" && ctx.state !== "closed") {
       try {
         await ctx.resume();
       } catch (err) {
         console.warn("[AudioEngine] resume 실패:", err);
       }
     }
+    if (elementPlay) await elementPlay;
     return ctx;
+  }
+
+  /**
+   * 출력 경로 선택. "element"면 MediaStream → 숨은 <audio>로 내보내 모바일에서
+   * 무음 스위치 영향과 화면 꺼짐 시 중단을 줄인다. 재생이 막히면 자동으로 "direct"로 돌아간다.
+   */
+  setOutputMode(mode) {
+    this._outputPref = mode === "element" ? "element" : "direct";
+    if (this._ctx && this._ctx.state !== "closed") this._connectOutput();
+  }
+
+  /** 실제로 쓰고 있는 출력 경로 ("direct" | "element") */
+  get outputMode() {
+    return this._outputMode;
+  }
+
+  /** 화면이 다시 켜졌을 때 등: 운영체제가 멈춘 오디오를 다시 깨운다 (일시정지 상태면 그대로) */
+  wake() {
+    if (!this._ctx || this._state === "paused") return;
+    if (this._ctx.state !== "running" && this._ctx.state !== "closed") {
+      this._ctx.resume().catch(() => { /* 다음 사용자 조작 때 다시 시도 */ });
+    }
+    if (this._scheduled.length > 0) this._playOutputElement();
+  }
+
+  _connectOutput() {
+    const ctx = this._ctx;
+    if (!ctx || !this._compressor) return;
+    const wantElement = this._outputPref === "element"
+      && typeof ctx.createMediaStreamDestination === "function"
+      && typeof document !== "undefined";
+    if (wantElement && !this._streamDest) {
+      try {
+        this._streamDest = ctx.createMediaStreamDestination();
+      } catch (_) {
+        this._streamDest = null;
+      }
+    }
+    // 기존 출력 연결만 끊는다 (레벨 측정용 분석기 탭은 유지)
+    try { this._compressor.disconnect(ctx.destination); } catch (_) { /* 연결 안 됨 */ }
+    if (this._streamDest) {
+      try { this._compressor.disconnect(this._streamDest); } catch (_) { /* 연결 안 됨 */ }
+    }
+    if (wantElement && this._streamDest) {
+      this._compressor.connect(this._streamDest);
+      this._outputMode = "element";
+    } else {
+      this._compressor.connect(ctx.destination);
+      this._outputMode = "direct";
+      if (this._outEl) {
+        try { this._outEl.pause(); } catch (_) { /* 무시 */ }
+      }
+    }
+  }
+
+  _ensureOutputElement() {
+    if (this._outEl) return this._outEl;
+    if (!this._streamDest || typeof document === "undefined") return null;
+    const el = document.createElement("audio");
+    el.setAttribute("playsinline", "");
+    el.playsInline = true;
+    el.preload = "auto";
+    el.hidden = true;
+    el.setAttribute("aria-hidden", "true");
+    el.srcObject = this._streamDest.stream;
+    (document.body || document.documentElement).appendChild(el);
+    this._outEl = el;
+    return el;
+  }
+
+  /** element 출력이면 숨은 <audio>를 재생 상태로 (실패하면 기본 출력으로 전환) → Promise<boolean> */
+  _playOutputElement() {
+    if (this._outputMode !== "element") return Promise.resolve(true);
+    const el = this._ensureOutputElement();
+    if (!el) {
+      this._fallbackToDirect("출력 요소를 만들 수 없습니다");
+      return Promise.resolve(false);
+    }
+    if (!el.paused) return Promise.resolve(true);
+    let p;
+    try {
+      p = el.play();
+    } catch (err) {
+      this._fallbackToDirect(err);
+      return Promise.resolve(false);
+    }
+    return Promise.resolve(p).then(
+      () => true,
+      (err) => {
+        this._fallbackToDirect(err);
+        return false;
+      },
+    );
+  }
+
+  _fallbackToDirect(reason) {
+    if (this._outputMode !== "element") return;
+    console.warn("[AudioEngine] <audio> 출력을 쓸 수 없어 기본 출력으로 전환합니다:", reason);
+    this._outputPref = "direct";
+    this._connectOutput();
+    this._emit("outputchange", { mode: this._outputMode, reason: String((reason && reason.message) || reason || "") });
   }
 
   _ensureContext() {
@@ -239,7 +361,13 @@ export class AudioEngine extends EventTarget {
     this._masterAnalyser.smoothingTimeConstant = 0.3;
 
     this._master.connect(this._compressor);
-    this._compressor.connect(ctx.destination);
+    this._streamDest = null; // 새 컨텍스트에는 새 MediaStream 출력이 필요
+    if (this._outEl) {
+      try { this._outEl.pause(); } catch (_) { /* 무시 */ }
+      this._outEl.remove();
+      this._outEl = null;
+    }
+    this._connectOutput(); // destination 또는 MediaStream(<audio>)
     this._compressor.connect(this._masterAnalyser); // 레벨 측정용 탭
     this._masterBuf = this._makeAnalyserBuffer(this._masterAnalyser);
 
@@ -431,6 +559,8 @@ export class AudioEngine extends EventTarget {
     this._pendingDrain = true;
 
     if (this._state === "idle") this._setState("playing");
+    // element 출력이 정지 뒤 멈춰 있으면 다시 재생 (한 번 허용된 요소라 제스처 없이도 재생 가능)
+    if (this._state !== "paused") this._playOutputElement();
     this._startTicker();
     return { startTime, duration };
   }
@@ -500,6 +630,9 @@ export class AudioEngine extends EventTarget {
   pause() {
     if (!this._ctx || this._state === "paused") return Promise.resolve();
     this._setState("paused");
+    if (this._outEl) {
+      try { this._outEl.pause(); } catch (_) { /* 무시 */ }
+    }
     return this._ctx.suspend().catch((err) => {
       console.warn("[AudioEngine] suspend 실패:", err);
     });
@@ -510,7 +643,9 @@ export class AudioEngine extends EventTarget {
     if (this._state === "paused") {
       this._setState(this._scheduled.length > 0 ? "playing" : "idle");
     }
-    if (this._ctx.state === "suspended") {
+    this._playOutputElement();
+    // iOS는 전화 등으로 끊기면 "interrupted" 상태가 되므로 running이 아니면 모두 재개를 시도
+    if (this._ctx.state !== "running" && this._ctx.state !== "closed") {
       return this._ctx.resume().catch((err) => {
         console.warn("[AudioEngine] resume 실패:", err);
       });
@@ -534,6 +669,16 @@ export class AudioEngine extends EventTarget {
       this._ctx.resume().catch(() => { /* 무시 */ });
     }
     this._setState("idle");
+  }
+
+  /**
+   * 방송/재생이 끝났을 때 호출: 숨은 <audio>를 멈춰 잠금 화면의 '재생 중' 표시를 끈다.
+   * (재생 도중 버퍼가 잠깐 비는 것만으로는 멈추지 않는다 — 화면이 꺼진 동안 페이지가 정지되지 않게)
+   */
+  idleOutput() {
+    if (this._outEl && this._scheduled.length === 0) {
+      try { this._outEl.pause(); } catch (_) { /* 무시 */ }
+    }
   }
 
   /** stop + 타임라인 비움 */
