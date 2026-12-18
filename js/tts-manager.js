@@ -20,8 +20,21 @@ const MIN_SPEED = 0.5;
 const MAX_SPEED = 2.0;
 const AUTO_STEPS_WEBGPU = 8;
 const AUTO_STEPS_WASM = 5;
+const AUTO_STEPS_MOBILE = 5; // 모바일은 백엔드와 상관없이 가볍게 (발열·배터리)
 const MIN_STEPS = 1;
 const MAX_STEPS = 50;
+
+// 모델 캐시 위치 — tts-worker.js의 CACHE_NAME / CACHE_KEY_PREFIX / 파일 목록과 같아야 한다
+const MODEL_CACHE_NAME = "onair-supertonic3-3cadd1e";
+const MODEL_CACHE_PREFIX = "https://cache.onair-desk/supertonic3/3cadd1e/";
+const MODEL_CACHE_FILES = [
+  "onnx/tts.json",
+  "onnx/unicode_indexer.json",
+  "onnx/duration_predictor.onnx",
+  "onnx/text_encoder.onnx",
+  "onnx/vector_estimator.onnx",
+  "onnx/vocoder.onnx",
+];
 
 /** 지정한 name을 가진 Error 생성 */
 function makeError(name, message) {
@@ -92,12 +105,12 @@ export class TTSManager extends EventTarget {
    * 실패하면 다음 호출에서 다시 시도할 수 있다.
    * @returns {Promise<{backend: string, sampleRate: number}>}
    */
-  init({ backend = "auto" } = {}) {
+  init({ backend = "auto", lowMemory = false, mobile = false } = {}) {
     if (this._disposed) return Promise.reject(disposedError());
     if (this._initPromise) return this._initPromise;
 
     const normalizedBackend = backend === "wasm" ? "wasm" : "auto";
-    this._initOptions = { backend: normalizedBackend };
+    this._initOptions = { backend: normalizedBackend, lowMemory: lowMemory === true, mobile: mobile === true };
 
     let worker;
     try {
@@ -117,7 +130,11 @@ export class TTSManager extends EventTarget {
     this._initPromise = promise;
 
     try {
-      worker.postMessage({ type: "init", id, config: { backend: normalizedBackend } });
+      worker.postMessage({
+        type: "init",
+        id,
+        config: { backend: normalizedBackend, lowMemory: this._initOptions.lowMemory },
+      });
     } catch (err) {
       const entry = this._pending.get(id);
       this._pending.delete(id);
@@ -184,6 +201,30 @@ export class TTSManager extends EventTarget {
       } catch {
         /* 무시 */
       }
+    }
+  }
+
+  /**
+   * 모델 파일이 브라우저 캐시에 모두 있는지 확인한다 (네트워크·워커 없이 메인 스레드에서).
+   * @returns {Promise<{supported: boolean, complete: boolean, cachedFiles: number, totalFiles: number}>}
+   */
+  async checkModelCache() {
+    const totalFiles = MODEL_CACHE_FILES.length;
+    if (typeof caches === "undefined" || !caches || typeof caches.open !== "function") {
+      return { supported: false, complete: false, cachedFiles: 0, totalFiles };
+    }
+    try {
+      if (typeof caches.has === "function" && !(await caches.has(MODEL_CACHE_NAME))) {
+        return { supported: true, complete: false, cachedFiles: 0, totalFiles };
+      }
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      let cachedFiles = 0;
+      for (const p of MODEL_CACHE_FILES) {
+        if (await cache.match(MODEL_CACHE_PREFIX + p)) cachedFiles += 1;
+      }
+      return { supported: true, complete: cachedFiles === totalFiles, cachedFiles, totalFiles };
+    } catch {
+      return { supported: false, complete: false, cachedFiles: 0, totalFiles };
     }
   }
 
@@ -384,9 +425,10 @@ export class TTSManager extends EventTarget {
     }
   }
 
-  /** "auto" → WebGPU 8, WASM 5. 숫자(문자열 포함)는 정수로 보정 */
+  /** "auto" → 모바일 5, 그 외 WebGPU 8 / WASM 5. 숫자(문자열 포함)는 정수로 보정 */
   _resolveSteps(steps) {
-    const auto = this._backend === "webgpu" ? AUTO_STEPS_WEBGPU : AUTO_STEPS_WASM;
+    const mobile = !!(this._initOptions && this._initOptions.mobile);
+    const auto = mobile ? AUTO_STEPS_MOBILE : this._backend === "webgpu" ? AUTO_STEPS_WEBGPU : AUTO_STEPS_WASM;
     if (steps === "auto" || steps == null || steps === "") return auto;
     const n = Math.round(Number(steps));
     if (!Number.isFinite(n) || n < MIN_STEPS || n > MAX_STEPS) return auto;

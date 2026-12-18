@@ -37,7 +37,16 @@ const AVAILABLE_LANGS = [
 
 const PROGRESS_INTERVAL_MS = 100;     // 파일별 진행률 보고 최소 간격
 const STALL_TIMEOUT_MS = 60000;       // 데이터가 이만큼 안 들어오면 다운로드 중단
-const CHUNK_SILENCE_SEC = 0.2;        // 긴 대사 청크 사이 무음
+// 끊어읽기: 대사를 문장 단위로 따로 합성(문장마다 자연스러운 끝 억양)하고, 끝 부호에 맞는 쉼을 넣어 잇는다.
+// 쉼 길이는 말 속도에 반비례(speed가 낮으면 쉼도 길어짐).
+const PAUSE_SENTENCE_SEC = 0.34;      // . 。
+const PAUSE_QUESTION_SEC = 0.4;       // ? ？
+const PAUSE_EXCLAIM_SEC = 0.36;       // ! ！
+const PAUSE_ELLIPSIS_SEC = 0.5;       // … (머뭇거림)
+const PAUSE_SPLIT_SEC = 0.22;         // 너무 긴 문장을 쉼표 등에서 나눈 곳
+const MIN_SENTENCE_CORE = 4;          // 이보다 짧은 문장(공백·부호·태그 제외)은 이웃 문장과 합쳐 합성
+const PART_PAD_START_SEC = 0.015;     // 문장 조각 앞쪽 무음 여유
+const PART_PAD_END_SEC = 0.05;        // 문장 조각 뒤쪽 여유(끝소리 감쇠 보존)
 const TRIM_THRESHOLD = 0.002;         // 앞뒤 무음 판정 임계값
 const TRIM_PAD_SEC = 0.03;            // 트리밍 여유
 const EMPTY_SILENCE_SEC = 0.25;       // 합성할 내용이 없을 때 돌려줄 무음 길이
@@ -102,6 +111,8 @@ async function handleInit(id, config) {
   const cfg = config && typeof config === "object" ? config : {};
   const requested = cfg.backend === "wasm" ? "wasm" : "auto";
   const ortUrl = typeof cfg.ortUrl === "string" && cfg.ortUrl.trim() ? cfg.ortUrl.trim() : DEFAULT_ORT_URL;
+  // 저메모리 모드(모바일): 모델을 하나씩 받아 세션을 만들고 바로 버퍼를 놓아 메모리 최고점을 낮춘다
+  const lowMemory = cfg.lowMemory === true;
 
   // 이미 준비되어 있고 요청과 호환되면 그대로 ready
   if (state.sessions && (requested === "auto" || state.backend === "wasm")) {
@@ -120,6 +131,15 @@ async function handleInit(id, config) {
 
   const allFiles = [FILE_TTS_JSON, FILE_INDEXER].concat(MODEL_FILES);
   const tracker = createProgressTracker(id, allFiles);
+
+  if (lowMemory) {
+    const result = await initSequential(id, requested, tracker);
+    state.sessions = result.sessions;
+    state.backend = result.backend;
+    self.postMessage({ type: "ready", id, backend: result.backend, sampleRate: state.sampleRate });
+    return;
+  }
+
   const abort = new AbortController();
   const guard = (p) => p.catch((e) => {
     abort.abort();
@@ -173,9 +193,7 @@ async function handleInit(id, config) {
     try {
       sessions = await createSessions(modelBytes, "wasm", id, tracker);
     } catch (err) {
-      // 캐시된 모델이 손상됐을 수 있으므로 모델 캐시를 지워 다음 시도에서 다시 받게 함
-      await purgeModelCache();
-      throw new Error(`TTS 모델 세션을 만들지 못했습니다: ${err && err.message ? err.message : err}`);
+      throw await sessionFailure(err);
     }
   }
 
@@ -283,6 +301,90 @@ async function createSessions(modelBytes, provider, id, tracker) {
   } catch (err) {
     await releaseSessionSet(created);
     throw err;
+  }
+}
+
+/* ───────────────────────── 저메모리(모바일) 초기화 ───────────────────────── */
+
+// 메모리 부족으로 보이는 오류인지 (이 경우 캐시는 멀쩡하므로 지우지 않는다)
+function isMemoryError(err) {
+  const msg = String((err && (err.message || err.name)) || err || "");
+  return /memory|alloc|RangeError|OOM|out of bounds|Aborted\(/i.test(msg);
+}
+
+// WASM 세션 생성 실패 처리: 메모리 부족이면 안내, 그 외에는 캐시 손상 가능성 → 모델 캐시 삭제
+async function sessionFailure(err) {
+  const detail = err && err.message ? err.message : String(err);
+  if (isMemoryError(err)) {
+    return new Error(`메모리가 부족해 음성 모델을 올리지 못했습니다. 다른 탭과 앱을 닫고 다시 시도하세요. (${detail})`);
+  }
+  await purgeModelCache();
+  return new Error(`TTS 모델 세션을 만들지 못했습니다: ${detail}`);
+}
+
+function sessionOptions(provider, lowMemory) {
+  const opts = { executionProviders: [provider], graphOptimizationLevel: "all" };
+  if (lowMemory && provider === "wasm") {
+    // 메모리 아레나/패턴 사전 할당을 끄면 최고 메모리가 줄어든다 (속도는 약간 손해)
+    opts.enableCpuMemArena = false;
+    opts.enableMemPattern = false;
+  }
+  return opts;
+}
+
+// 큰 모델부터 하나씩: 받기(또는 캐시 읽기) → 세션 생성 → 버퍼 해제
+async function createSessionsSequential(provider, id, tracker) {
+  const ort = state.ort;
+  const order = MODEL_FILES.slice().sort((a, b) => b.size - a.size);
+  const created = {};
+  try {
+    for (let i = 0; i < order.length; i++) {
+      const f = order[i];
+      let bytes = (await loadBytes(f.path, tracker, null)).bytes;
+      postCompileProgress(id, tracker, f.path, i, order.length);
+      created[f.key] = await ort.InferenceSession.create(bytes, sessionOptions(provider, true));
+      bytes = null; // 다음 모델을 받기 전에 GC가 회수할 수 있게
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    postCompileProgress(id, tracker, order[order.length - 1].path, order.length, order.length);
+    return created;
+  } catch (err) {
+    await releaseSessionSet(created);
+    throw err;
+  }
+}
+
+async function initSequential(id, requested, tracker) {
+  const ttsJson = await loadJsonFile(FILE_TTS_JSON.path, tracker, null);
+  const indexer = await loadJsonFile(FILE_INDEXER.path, tracker, null);
+  if (!Array.isArray(indexer) || indexer.length === 0) {
+    await deleteCacheKey(FILE_INDEXER.path);
+    throw new Error("unicode_indexer.json 형식이 올바르지 않습니다.");
+  }
+  state.cfg = readModelConfig(ttsJson);
+  state.sampleRate = state.cfg.sampleRate;
+  state.indexer = indexer;
+
+  if (requested === "auto" && (await hasWebGPU())) {
+    let sessions = null;
+    try {
+      sessions = await createSessionsSequential("webgpu", id, tracker);
+      state.sessions = sessions;
+      state.backend = "webgpu";
+      await warmUp(id, tracker);
+      return { sessions, backend: "webgpu" };
+    } catch (err) {
+      console.warn("[tts-worker] WebGPU 초기화 실패(저메모리 모드), WASM으로 전환합니다:", err);
+      state.sessions = null;
+      state.backend = null;
+      if (sessions) await releaseSessionSet(sessions);
+    }
+  }
+  try {
+    const sessions = await createSessionsSequential("wasm", id, tracker);
+    return { sessions, backend: "wasm" };
+  } catch (err) {
+    throw await sessionFailure(err);
   }
 }
 
@@ -655,26 +757,46 @@ function makeSilence(sec) {
 
 async function synthesizeText(text, lang, style, steps, speed) {
   const maxLen = lang === "ko" || lang === "ja" ? 120 : 300;
-  const chunks = chunkText(text, maxLen);
+  const pieces = splitForSpeech(text, maxLen);
   const parts = [];
-  for (const chunk of chunks) {
-    const wav = await inferChunk(chunk, lang, style, steps, speed);
-    if (wav && wav.length > 0) parts.push(wav);
+  for (const piece of pieces) {
+    const wav = await inferChunk(piece.text, lang, style, steps, speed);
+    const trimmed = wav && wav.length > 0 ? trimEdges(wav) : null;
+    if (trimmed) parts.push({ wav: trimmed, pause: piece.pause });
   }
   if (parts.length === 0) return makeSilence(EMPTY_SILENCE_SEC);
 
-  // 청크 사이 0.2초 무음으로 연결
-  const silenceLen = Math.floor(CHUNK_SILENCE_SEC * state.sampleRate);
+  // 문장 조각 사이에 끝 부호에 맞는 쉼을 넣어 연결 (말이 느릴수록 쉼도 길게)
+  const sr = state.sampleRate;
+  const pace = speed > 0 ? speed : 1;
+  const gaps = parts.map((p, i) => (i < parts.length - 1 ? Math.round((p.pause / pace) * sr) : 0));
   let total = 0;
-  for (let i = 0; i < parts.length; i++) total += parts[i].length + (i > 0 ? silenceLen : 0);
+  for (let i = 0; i < parts.length; i++) total += parts[i].wav.length + gaps[i];
   const joined = new Float32Array(total);
   let offset = 0;
   for (let i = 0; i < parts.length; i++) {
-    if (i > 0) offset += silenceLen;
-    joined.set(parts[i], offset);
-    offset += parts[i].length;
+    joined.set(parts[i].wav, offset);
+    offset += parts[i].wav.length + gaps[i];
   }
   return postProcess(joined);
+}
+
+/** 조각 앞뒤의 무음을 잘라 쉼 길이를 일정하게 (소리가 없으면 null) */
+function trimEdges(wav) {
+  const n = wav.length;
+  let first = -1;
+  for (let i = 0; i < n; i++) {
+    if (Math.abs(wav[i]) >= TRIM_THRESHOLD) { first = i; break; }
+  }
+  if (first < 0) return null;
+  let last = first;
+  for (let i = n - 1; i >= first; i--) {
+    if (Math.abs(wav[i]) >= TRIM_THRESHOLD) { last = i; break; }
+  }
+  const sr = state.sampleRate;
+  const start = Math.max(0, first - Math.round(PART_PAD_START_SEC * sr));
+  const end = Math.min(n, last + 1 + Math.round(PART_PAD_END_SEC * sr));
+  return wav.slice(start, end);
 }
 
 /** 앞뒤 무음 트리밍 + 피크 정규화 */
@@ -891,39 +1013,74 @@ function preprocessText(text, lang) {
   return `<${lang}>${text}</${lang}>`;
 }
 
-/* ───────────────────────── 문장 분할 (공식 helper.js 포팅) ───────────────────────── */
+/* ───────────────────────── 끊어읽기용 문장 분할 ───────────────────────── */
 
-function chunkText(text, maxLen = 300) {
-  if (typeof text !== "string") {
-    throw new Error(`chunkText expects a string, got ${typeof text}`);
+// 문장 경계: 끝 부호(. ! ? …) + 공백 (흔한 영어 약어·단일 대문자 약어 제외, 공식 helper.js 정규식 기반),
+// 일본어·중국어식 끝 부호(。！？)는 공백 없이도 경계
+const SENTENCE_SPLIT_RE = /(?<!Mr\.|Mrs\.|Ms\.|Dr\.|Prof\.|Sr\.|Jr\.|Ph\.D\.|etc\.|e\.g\.|i\.e\.|vs\.|Inc\.|Ltd\.|Co\.|Corp\.|St\.|Ave\.|Blvd\.)(?<!\b[A-Z]\.)(?<=[.!?…])\s+|(?<=[。！？])\s*/;
+const EXPR_TAG_RE = /<\s*(laugh|sigh|breath)\s*\/?\s*>/gi;
+
+/** 문장의 실제 글자 수(공백·부호·표현 태그 제외) */
+function sentenceCore(s) {
+  return s.replace(EXPR_TAG_RE, "").replace(/[\s.,!?…~·'"“”‘’。、，！？:;-]/g, "").length;
+}
+
+/** 끝 부호로 쉼 길이 결정 */
+function pauseAfter(s) {
+  const t = s.replace(EXPR_TAG_RE, "").trim();
+  if (/(…|\.\.\.)["'”’」』]*$/.test(t)) return PAUSE_ELLIPSIS_SEC;
+  if (/[?？]["'”’」』]*$/.test(t)) return PAUSE_QUESTION_SEC;
+  if (/[!！]["'”’」』]*$/.test(t)) return PAUSE_EXCLAIM_SEC;
+  if (/[.。]["'”’」』]*$/.test(t)) return PAUSE_SENTENCE_SEC;
+  return PAUSE_SPLIT_SEC;
+}
+
+/** 너무 긴 문장을 쉼표 → 공백 순으로 maxLen 이하 조각으로 나눈다 */
+function splitLong(sentence, maxLen) {
+  if (sentence.length <= maxLen) return [sentence];
+  const out = [];
+  let rest = sentence;
+  while (rest.length > maxLen) {
+    const window = rest.slice(0, maxLen);
+    let cut = Math.max(window.lastIndexOf(", "), window.lastIndexOf("， "), window.lastIndexOf("、"));
+    if (cut < maxLen * 0.4) cut = window.lastIndexOf(" ");
+    if (cut < maxLen * 0.4) cut = maxLen - 1;
+    out.push(rest.slice(0, cut + 1).trim());
+    rest = rest.slice(cut + 1).trim();
+  }
+  if (rest) out.push(rest);
+  return out.filter(Boolean);
+}
+
+/**
+ * 대사 → 합성 조각 목록 [{ text, pause }]. 문장마다 한 조각(아주 짧은 문장은 이웃과 합침),
+ * 긴 문장은 쉼표에서 나눔. pause = 그 조각 뒤에 넣을 쉼(초).
+ */
+function splitForSpeech(text, maxLen) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const raw = clean.split(SENTENCE_SPLIT_RE).map((s) => (s || "").trim()).filter(Boolean);
+
+  // 아주 짧은 문장("네." "아." 태그만 있는 조각)은 다음 문장과 합친다 (마지막이면 앞 문장에 붙임)
+  const merged = [];
+  let carry = "";
+  for (const s of raw) {
+    const cur = carry ? `${carry} ${s}` : s;
+    if (sentenceCore(cur) < MIN_SENTENCE_CORE) {
+      carry = cur;
+      continue;
+    }
+    merged.push(cur);
+    carry = "";
+  }
+  if (carry) {
+    if (merged.length) merged[merged.length - 1] = `${merged[merged.length - 1]} ${carry}`;
+    else merged.push(carry);
   }
 
-  // 문단 분할 (빈 줄 기준)
-  const paragraphs = text.trim().split(/\n\s*\n+/).filter((p) => p.trim());
-  const chunks = [];
-
-  for (let paragraph of paragraphs) {
-    paragraph = paragraph.trim();
-    if (!paragraph) continue;
-
-    // 문장 경계(마침표/물음표/느낌표 + 공백)로 분할, 흔한 약어와 단일 대문자 약어는 제외
-    const sentences = paragraph.split(/(?<!Mr\.|Mrs\.|Ms\.|Dr\.|Prof\.|Sr\.|Jr\.|Ph\.D\.|etc\.|e\.g\.|i\.e\.|vs\.|Inc\.|Ltd\.|Co\.|Corp\.|St\.|Ave\.|Blvd\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+/);
-
-    let currentChunk = "";
-    for (const sentence of sentences) {
-      if (currentChunk.length + sentence.length + 1 <= maxLen) {
-        currentChunk += (currentChunk ? " " : "") + sentence;
-      } else {
-        if (currentChunk) {
-          chunks.push(currentChunk.trim());
-        }
-        currentChunk = sentence;
-      }
-    }
-    if (currentChunk) {
-      chunks.push(currentChunk.trim());
-    }
+  const pieces = [];
+  for (const sentence of merged) {
+    for (const part of splitLong(sentence, maxLen)) pieces.push({ text: part, pause: pauseAfter(part) });
   }
-
-  return chunks.filter((c) => c.length > 0);
+  return pieces;
 }
