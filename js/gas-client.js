@@ -249,6 +249,15 @@ export class GasClient {
     return this.request("start", { brief }, { timeoutMs: 120000, retries: 0 });
   }
 
+  /**
+   * 첫 구간 일괄 생성 (회차당 1회, 약 3~4분 분량).
+   * 서버 측 멱등(이미 저장된 줄은 그대로 반환)이지만, 한 번에 오래 걸리는 요청이라
+   * 여기서는 재시도하지 않고 호출한 쪽(app.js)이 재시도/폴백을 결정합니다.
+   */
+  prefill(episodeId, seq = 0, { signal } = {}) {
+    return this.request("prefill", { episodeId, seq }, { timeoutMs: 240000, retries: 0, signal });
+  }
+
   /** 다음 줄 생성 (서버 측 멱등: 같은 seq 재요청 시 저장된 줄 반환) */
   turn(episodeId, seq) {
     return this.request("turn", { episodeId, seq }, { timeoutMs: 120000 });
@@ -261,7 +270,7 @@ export class GasClient {
 
   /** 저장된 회차 목록 (최신순) */
   list(limit = 50) {
-    const n = Math.min(200, Math.max(1, Math.floor(Number(limit) || 50)));
+    const n = Math.min(500, Math.max(1, Math.floor(Number(limit) || 50)));
     return this.request("list", { limit: n }, { timeoutMs: 45000 });
   }
 

@@ -14,7 +14,7 @@
 
 // ───────────────────────────── 상수 ─────────────────────────────
 
-var VERSION = "1.0.0";
+var VERSION = "1.1.0";
 var SERVICE_NAME = "onair-desk";
 
 var ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
@@ -23,6 +23,16 @@ var FALLBACK_BETA = "server-side-fallback-2026-07-01";
 var MAX_TOKENS = 8000;
 var RETRY_STATUSES = [429, 500, 502, 503, 504, 529];
 var RETRY_DELAYS_MS = [1000, 2500];
+// 웹 검색 서버 도구 (기획 단계 리서치, Settings.webSearch)
+var WEB_SEARCH_TOOL = { type: "web_search_20260318", name: "web_search", max_uses: 3 };
+var DIRECTOR_SEARCH_MAX_TOKENS = 16000;
+var PAUSE_TURN_MAX_RESUMES = 3;
+// 첫 구간 일괄 생성 (prefill, 1.3)
+var PREFILL_MAX_TOKENS = 16000;
+var PREFILL_TIME_BUDGET_MS = 150000;
+var PREFILL_MAX_LINES = 40;
+var PREFILL_CHUNK_MAX_LINES = 20;
+var PREFILL_SEC_PER_LINE = 13;
 
 var PIN_FAIL_KEY = "onair_pin_fail_count";
 var PIN_LOCK_KEY = "onair_pin_lock_until";
@@ -86,13 +96,15 @@ var SETTINGS_DEFAULTS = [
   { key: "language", value: "ko", description: "방송 언어 코드 (en, ko, ja, de, fr, es 등 31종)" },
   { key: "tone", value: "friendly", description: "톤: friendly / debate / playful / interview / news" },
   { key: "targetTurns", value: 28, description: "대화 턴 수 (8~80)" },
+  { key: "webSearch", value: true, description: "기획 단계에서 웹 검색으로 주제 사실 확인 → 모든 화자가 참고 (TRUE/FALSE)" },
   { key: "ttsSpeed", value: 1.05, description: "TTS 속도 (0.85~1.35)" },
   { key: "ttsSteps", value: "auto", description: "TTS 품질 스텝 (auto / 5 / 8 / 12)" },
   { key: "overlapMs", value: 120, description: "화자 교대 겹침 ms (0~400)" },
+  { key: "prefillSeconds", value: 210, description: "첫 구간 일괄 생성 길이(초, 0~300; 0이면 끔). 출연진 중 최고 수준 모델이 이만큼을 한 번에 만든 뒤 재생 시작" },
   { key: "adsEnabled", value: true, description: "광고 편성 사용 (TRUE/FALSE)" },
   { key: "adBreaks", value: "auto", description: "광고 브레이크 수 (auto 또는 0~3)" },
   { key: "reuseEnabled", value: true, description: "비슷한 기존 회차 재사용 (TRUE/FALSE)" },
-  { key: "reuseThreshold", value: 0.6, description: "주제 유사도 자동 매칭 기준 (0~1, 높을수록 엄격)" }
+  { key: "reuseThreshold", value: 0.85, description: "주제 유사도 자동 매칭 기준 (0~1, 높을수록 엄격). 이보다 낮은 후보는 판정 호출로 확인" }
 ];
 
 var SCHEMAS_ = {
@@ -108,9 +120,9 @@ var SCHEMAS_ = {
   Episodes: {
     headers: ["id", "createdAt", "updatedAt", "status", "title", "topic", "language", "tone", "targetTurns",
       "plannedLines", "hostIndex", "speakersJson", "outlineJson", "adPlanJson", "lineCount", "inputTokens",
-      "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reuseCount"],
+      "outputTokens", "cacheReadTokens", "cacheWriteTokens", "reuseCount", "researchJson"],
     textCols: ["id", "createdAt", "updatedAt", "status", "title", "topic", "language", "tone",
-      "speakersJson", "outlineJson", "adPlanJson"]
+      "speakersJson", "outlineJson", "adPlanJson", "researchJson"]
   },
   Lines: {
     headers: ["episodeId", "seq", "kind", "speakerIndex", "speakerName", "level", "model", "text",
@@ -120,7 +132,7 @@ var SCHEMAS_ = {
   TokenLog: {
     headers: ["timestamp", "episodeId", "kind", "seq", "speakerIndex", "level", "requestedModel", "servedModel",
       "effort", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "stopReason",
-      "latencyMs", "fallback"],
+      "latencyMs", "fallback", "webSearches"],
     textCols: ["timestamp", "episodeId", "kind", "level", "requestedModel", "servedModel", "effort", "stopReason"]
   }
 };
@@ -176,6 +188,7 @@ function handleRequest_(body) {
       ping: actionPing_,
       config: actionConfig_,
       start: actionStart_,
+      prefill: actionPrefill_,
       turn: actionTurn_,
       finish: actionFinish_,
       list: actionList_,
@@ -355,6 +368,11 @@ function sanitizeSettings_(raw) {
   var ov = numOrNull_(raw.overlapMs);
   s.overlapMs = ov === null ? 120 : Math.round(clamp_(ov, 0, 400));
 
+  var pf = numOrNull_(raw.prefillSeconds);
+  s.prefillSeconds = pf === null ? 210 : Math.round(clamp_(pf, 0, 300));
+
+  s.webSearch = parseBool_(raw.webSearch, true);
+
   s.adsEnabled = parseBool_(raw.adsEnabled, true);
 
   var abRaw = String(raw.adBreaks === undefined ? "" : raw.adBreaks).trim().toLowerCase();
@@ -366,7 +384,7 @@ function sanitizeSettings_(raw) {
   s.reuseEnabled = parseBool_(raw.reuseEnabled, true);
 
   var th = numOrNull_(raw.reuseThreshold);
-  s.reuseThreshold = th === null ? 0.6 : Math.round(clamp_(th, 0, 1) * 1000) / 1000;
+  s.reuseThreshold = th === null ? 0.85 : Math.round(clamp_(th, 0, 1) * 1000) / 1000;
   return s;
 }
 
@@ -411,7 +429,7 @@ function actionConfig_() {
 
 function actionList_(p) {
   var limit = numOrNull_(p.limit);
-  limit = limit === null ? 50 : Math.round(clamp_(limit, 1, 200));
+  limit = limit === null ? 50 : Math.round(clamp_(limit, 1, 500));
   var all = readAllEpisodes_();
   var list = [];
   for (var i = 0; i < all.length; i++) {
@@ -420,6 +438,7 @@ function actionList_(p) {
     var summary = cloneJson_(ep);
     delete summary.outline;
     delete summary.adPlan;
+    delete summary.research;
     list.push(summary);
   }
   list.sort(function (a, b) { return (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0); });
@@ -546,6 +565,13 @@ function validateImportItem_(item) {
     if (!b || typeof b !== "object" || AD_SLOTS.indexOf(b.slot) < 0) throw bad("adPlan의 slot이 올바르지 않습니다.");
   });
   if (JSON.stringify(adPlan).length > 20000) throw bad("adPlan이 너무 큽니다.");
+  var research = e.research === undefined || e.research === null ? [] : e.research;
+  if (!Array.isArray(research) || research.length > 10) throw bad("research는 10개 이하 문자열 배열이어야 합니다.");
+  research = research.map(function (x) {
+    var s = oneLine_(x);
+    if (len(s) > 300) throw bad("research 항목이 300자를 넘습니다.");
+    return s;
+  }).filter(function (s) { return !!s; });
   var createdMs = Date.parse(String(e.createdAt || ""));
   var createdAt = isFinite(createdMs) ? new Date(createdMs).toISOString() : isoNow_();
   var tot = (e.totals && typeof e.totals === "object") ? e.totals : {};
@@ -611,7 +637,8 @@ function validateImportItem_(item) {
         cacheReadTokens: nonNeg(tot.cacheReadTokens),
         cacheWriteTokens: nonNeg(tot.cacheWriteTokens)
       },
-      reuseCount: 0
+      reuseCount: 0,
+      research: research
     },
     lines: outLines
   };
@@ -690,7 +717,8 @@ function actionStart_(p) {
     adPlan: [],
     lineCount: 0,
     totals: zeroTotals_(),
-    reuseCount: 0
+    reuseCount: 0,
+    research: []
   };
   if (judgeUsage) addUsage_(ep.totals, judgeUsage);
 
@@ -701,7 +729,14 @@ function actionStart_(p) {
 
   var dir;
   try {
-    dir = callDirector_(ep);
+    try {
+      dir = callDirector_(ep, settings.webSearch);
+    } catch (errSearch) {
+      // 웹 검색 기획이 실패하면 검색 없이 한 번 더 (설정 오류는 그대로)
+      if (!settings.webSearch || (errSearch && errSearch.appCode === "NOT_CONFIGURED")) throw errSearch;
+      console.warn("웹 검색 기획 실패, 검색 없이 다시 기획합니다: " + (errSearch && errSearch.message ? errSearch.message : errSearch));
+      dir = callDirector_(ep, false);
+    }
   } catch (err3) {
     try {
       withLock_(function () {
@@ -723,6 +758,7 @@ function actionStart_(p) {
     var updated = updateEpisode_(ep.id, function (e) {
       e.title = dir.title;
       e.outline = dir.outline;
+      e.research = dir.facts;
       e.adPlan = adPlan;
       e.plannedLines = computePlannedLines_(e.targetTurns, adPlan);
       e.status = "live";
@@ -804,20 +840,24 @@ var DIRECTOR_SCHEMA = {
   type: "object",
   properties: {
     title: { type: "string" },
-    outline: { type: "array", items: { type: "string" } }
+    outline: { type: "array", items: { type: "string" } },
+    facts: { type: "array", items: { type: "string" } }
   },
-  required: ["title", "outline"],
+  required: ["title", "outline", "facts"],
   additionalProperties: false
 };
 
-function callDirector_(ep) {
+/** 회차 기획. useSearch면 web_search 서버 도구로 주제를 조사하고 리서치 노트(facts)를 만든다. */
+function callDirector_(ep, useSearch) {
   var cfg = getModelConfig_("director");
   var lang = langName_(ep.language);
   var system = [
     "You are the showrunner of a podcast. You plan episodes that several cast members will then perform as a natural, unscripted-sounding conversation.",
     "Plan for spoken audio: the episode is voiced by a text-to-speech engine.",
-    "Never invent specific statistics, quotes or sources.",
-    "Output language: " + lang + " (" + ep.language + "). Write the title and every outline point in " + lang + " only."
+    useSearch
+      ? "Before planning, research the topic with the web_search tool: one to three focused searches for reliable, current information. Base the plan and the facts on what you find, and never invent statistics, quotes or sources."
+      : "Never invent specific statistics, quotes or sources.",
+    "Output language: " + lang + " (" + ep.language + "). Write the title, every outline point and every fact in " + lang + " only."
   ].join("\n");
 
   var cast = ep.speakers.map(function (s, i) {
@@ -834,7 +874,10 @@ function callDirector_(ep) {
     "",
     "Return JSON with:",
     "- \"title\": a short, catchy episode title (at most 40 characters), without quotes or emoji.",
-    "- \"outline\": 4 to 6 discussion points in order, each a short phrase (at most 60 characters), covering the discussion between the opening and the wrap-up. No numbering, no markdown."
+    "- \"outline\": 4 to 6 discussion points in order, each a short phrase (at most 60 characters), covering the discussion between the opening and the wrap-up. No numbering, no markdown.",
+    useSearch
+      ? "- \"facts\": 5 to 8 short background facts from your research that the cast can rely on during the show, each one sentence of at most 120 characters. Only facts supported by the search results. Write numbers, dates and units the way they are spoken in " + lang + " (Korean examples: \"이천이십육 년\", \"삼십 퍼센트\"). You may name the source organization inside the sentence, but no URLs, parentheses or markdown."
+      : "- \"facts\": an empty array."
   ].join("\n");
 
   var res = callClaude_({
@@ -842,7 +885,9 @@ function callDirector_(ep) {
     effort: cfg.effort,
     system: system,
     blocks: [{ type: "text", text: user }],
-    schema: DIRECTOR_SCHEMA
+    schema: DIRECTOR_SCHEMA,
+    tools: useSearch ? [WEB_SEARCH_TOOL] : null,
+    maxTokens: useSearch ? DIRECTOR_SEARCH_MAX_TOKENS : MAX_TOKENS
   });
   var data = res.data || {};
   var title = stripWrappingQuotes_(cleanLine_(data.title, 80, ""));
@@ -854,7 +899,13 @@ function callDirector_(ep) {
     }).filter(function (x) { return !!x; }).slice(0, 6);
   }
   if (!outline.length) outline = [Array.from(ep.topic).slice(0, 120).join("")];
-  return { title: title, outline: outline, usage: res.usage, stopReason: res.stopReason };
+  var facts = [];
+  if (useSearch && Array.isArray(data.facts)) {
+    facts = data.facts.map(function (x) {
+      return cleanLine_(String(x === null || x === undefined ? "" : x).replace(/^\s*(\d+[.)]|[-•·])\s*/, ""), 200, "");
+    }).filter(function (x) { return !!x; }).slice(0, 8);
+  }
+  return { title: title, outline: outline, facts: facts, usage: res.usage, stopReason: res.stopReason };
 }
 
 // ───────────────────────────── 재사용 (1.5) ─────────────────────────────
@@ -1109,18 +1160,31 @@ function actionTurn_(p) {
   if (seq > ep.lineCount) {
     throw appError_("SEQ_MISMATCH", "요청 순번이 맞지 않습니다.", { expected: ep.lineCount });
   }
+  assertGeneratable_(ep, seq);
+  var lines = loadLines_(episodeId);
+  if (lines.length !== ep.lineCount) {
+    throw appError_("INTERNAL", "회차 데이터가 일치하지 않습니다 (저장된 줄 " + lines.length + " / 기록 " + ep.lineCount + ").");
+  }
+  var g = generateLine_(ep, lines, seq);
+  if (g.replay) return replayTurn_(getEpisode_(episodeId), seq);
+  return g.result;
+}
+
+function assertGeneratable_(ep, seq) {
   if (ep.status !== "live" || seq >= ep.plannedLines) {
     throw appError_("EPISODE_CLOSED", "이미 종료된 회차입니다.");
   }
   if (!Array.isArray(ep.speakers) || ep.speakers.length < 2) {
     throw appError_("INTERNAL", "회차 출연진 정보가 손상되었습니다.");
   }
+}
 
-  var lines = loadLines_(episodeId);
-  if (lines.length !== ep.lineCount) {
-    throw appError_("INTERNAL", "회차 데이터가 일치하지 않습니다 (저장된 줄 " + lines.length + " / 기록 " + ep.lineCount + ").");
-  }
-
+/**
+ * 다음 한 줄 생성 + 저장 (turn 규칙). lines = 지금까지 저장된 전체 줄 (seq == lines.length).
+ * → { replay: true } (다른 요청이 같은 줄을 먼저 저장함) 또는 { replay: false, ep, line, result }
+ */
+function generateLine_(ep, lines, seq) {
+  var episodeId = ep.id;
   var T = ep.targetTurns;
   var h = ep.hostIndex;
   var host = ep.speakers[h];
@@ -1271,17 +1335,22 @@ function actionTurn_(p) {
     return { replay: false, ep: cur };
   });
 
-  if (commit.replay) return replayTurn_(getEpisode_(episodeId), seq);
+  if (commit.replay) return { replay: true };
 
   return {
+    replay: false,
+    ep: commit.ep,
     line: line,
-    done: done,
-    nextSpeaker: line.nextSpeaker,
-    phase: phase,
-    beatIndex: beatIndex,
-    plannedLines: commit.ep.plannedLines,
-    usage: usage,
-    totals: commit.ep.totals
+    result: {
+      line: line,
+      done: done,
+      nextSpeaker: line.nextSpeaker,
+      phase: phase,
+      beatIndex: beatIndex,
+      plannedLines: commit.ep.plannedLines,
+      usage: usage,
+      totals: commit.ep.totals
+    }
   };
 }
 
@@ -1294,26 +1363,306 @@ function replayTurn_(ep, seq) {
     if (lines[i].kind === "talk") talkBefore++;
   }
   if (!line) throw appError_("INTERNAL", "저장된 줄을 찾을 수 없습니다 (seq " + seq + ").");
-  var T = ep.targetTurns;
-  var phase, beatIndex;
-  if (line.kind === "talk") {
-    phase = phaseFor_(talkBefore, T);
-    beatIndex = beatFor_(talkBefore, T, ep.outline.length);
-  } else {
-    phase = line.kind === "break" ? "break" : "ad";
-    beatIndex = beatFor_(Math.max(0, talkBefore - 1), T, ep.outline.length);
-  }
-  var done = line.kind === "talk" && talkBefore + 1 >= T;
+  var m = lineMeta_(ep, line, talkBefore);
   return {
     line: line,
-    done: done,
+    done: m.done,
     nextSpeaker: line.nextSpeaker,
-    phase: phase,
-    beatIndex: beatIndex,
+    phase: m.phase,
+    beatIndex: m.beatIndex,
     plannedLines: ep.plannedLines,
     usage: null,
     totals: ep.totals
   };
+}
+
+/** 저장된 줄의 phase / beatIndex / done (talkBefore = 그 줄 앞의 대화 줄 수) */
+function lineMeta_(ep, line, talkBefore) {
+  var T = ep.targetTurns;
+  var B = (ep.outline || []).length;
+  if (line.kind === "talk") {
+    return { phase: phaseFor_(talkBefore, T), beatIndex: beatFor_(talkBefore, T, B), done: talkBefore + 1 >= T };
+  }
+  return { phase: line.kind === "break" ? "break" : "ad", beatIndex: beatFor_(Math.max(0, talkBefore - 1), T, B), done: false };
+}
+
+// ───────────────────────────── 첫 구간 일괄 생성 (prefill, 1.3) ─────────────────────────────
+
+function actionPrefill_(p) {
+  var startedAt = Date.now();
+  var episodeId = requireEpisodeId_(p.episodeId);
+  var seq = toIntOrNull_(p.seq);
+  if (seq === null || seq < 0) throw appError_("BAD_REQUEST", "seq는 0 이상의 정수여야 합니다.");
+  var settings = getSettings_();
+  var target = settings.prefillSeconds;
+
+  var ep = getEpisode_(episodeId);
+  if (seq > ep.lineCount) {
+    throw appError_("SEQ_MISMATCH", "요청 순번이 맞지 않습니다.", { expected: ep.lineCount });
+  }
+  var lines = loadLines_(episodeId);
+  if (lines.length !== ep.lineCount) {
+    throw appError_("INTERNAL", "회차 데이터가 일치하지 않습니다 (저장된 줄 " + lines.length + " / 기록 " + ep.lineCount + ").");
+  }
+
+  var out = [], beats = [], est = 0, last = null;
+  // lines[from..] 를 응답에 담는다
+  var take = function (from) {
+    var talkBefore = countTalk_(lines.slice(0, from));
+    for (var i = from; i < lines.length; i++) {
+      var l = lines[i];
+      var m = lineMeta_(ep, l, talkBefore);
+      if (l.kind === "talk") talkBefore++;
+      out.push(l);
+      beats.push(m.beatIndex);
+      est += estimateLineSeconds_(l.text, ep.language, settings.ttsSpeed);
+      last = { phase: m.phase, beatIndex: m.beatIndex, done: m.done, nextSpeaker: l.nextSpeaker };
+    }
+  };
+  take(seq);
+  if (!out.length) assertGeneratable_(ep, seq);
+
+  var usage = null, chunk = null, reason = "", errInfo = null;
+
+  // 1) 첫 구간: 출연진 중 최고 수준 모델 한 번의 호출
+  if (!out.length && seq === 0 && target > 0) {
+    var ch = null;
+    try {
+      ch = generateChunk_(ep, target);
+    } catch (errChunk) {
+      console.warn("첫 구간 호출 실패, 한 줄씩 생성합니다: " + (errChunk && errChunk.message ? errChunk.message : errChunk));
+      ch = null;
+    }
+    if (ch) {
+      usage = mergeUsage_(usage, ch.usage);
+      if (ch.conflict) {
+        ep = getEpisode_(episodeId);
+        lines = loadLines_(episodeId);
+        take(seq);
+      } else if (ch.lines.length) {
+        ep = ch.ep;
+        lines = ch.lines.slice();
+        take(seq);
+        chunk = { model: ch.model, level: ch.level, lines: ch.lines.length };
+      } else {
+        ep = ch.ep || ep;
+      }
+    }
+  }
+
+  // 2) 목표 길이에 못 미치면 turn 규칙으로 이어서
+  for (;;) {
+    if (last && last.done) { reason = "done"; break; }
+    if (est >= target) { reason = "target"; break; }
+    if (out.length >= PREFILL_MAX_LINES) { reason = "target"; break; }
+    if (Date.now() - startedAt > PREFILL_TIME_BUDGET_MS) { reason = "time"; break; }
+    if (ep.status !== "live" || lines.length >= ep.plannedLines) { reason = ep.status === "complete" ? "done" : "closed"; break; }
+    var nseq = lines.length;
+    var g;
+    try {
+      g = generateLine_(ep, lines, nseq);
+    } catch (err) {
+      if (!out.length) throw err;
+      reason = "error";
+      errInfo = { code: (err && err.appCode) || "INTERNAL", message: String((err && err.message) || err).slice(0, 300) };
+      break;
+    }
+    if (g.replay) {
+      ep = getEpisode_(episodeId);
+      lines = loadLines_(episodeId);
+      if (lines.length <= nseq) { reason = "closed"; break; }
+      take(nseq);
+      continue;
+    }
+    usage = mergeUsage_(usage, g.result.usage);
+    ep = g.ep;
+    lines.push(g.line);
+    take(nseq);
+  }
+
+  return {
+    lines: out,
+    beats: beats,
+    done: !!(last && last.done),
+    nextSpeaker: last ? last.nextSpeaker : ep.hostIndex,
+    phase: last ? last.phase : "opening",
+    beatIndex: last ? last.beatIndex : 0,
+    plannedLines: ep.plannedLines,
+    seconds: Math.round(est),
+    targetSeconds: target,
+    reason: reason,
+    error: errInfo,
+    chunk: chunk,
+    usage: usage,
+    totals: ep.totals
+  };
+}
+
+/** 재생 길이 추정(초) — 프론트 백프레셔와 같은 식 */
+function estimateLineSeconds_(text, lang, speed) {
+  var chars = String(text || "").replace(/<[^>]*>/g, "").replace(/\s+/g, "").length;
+  var cps = (lang === "ko" || lang === "ja") ? 7 : 15;
+  var sp = Number(speed) > 0 ? Number(speed) : 1;
+  return chars / cps / sp + 0.4;
+}
+
+/** 여러 호출의 usage 합계 */
+function mergeUsage_(acc, u) {
+  if (!u) return acc;
+  if (!acc) {
+    acc = { calls: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, latencyMs: 0, webSearches: 0, fallback: false, servedModel: "" };
+  }
+  acc.calls += 1;
+  acc.inputTokens += Number(u.inputTokens) || 0;
+  acc.outputTokens += Number(u.outputTokens) || 0;
+  acc.cacheReadTokens += Number(u.cacheReadTokens) || 0;
+  acc.cacheWriteTokens += Number(u.cacheWriteTokens) || 0;
+  acc.latencyMs += Number(u.latencyMs) || 0;
+  acc.webSearches += Number(u.webSearches) || 0;
+  if (u.fallback) { acc.fallback = true; acc.servedModel = u.servedModel || acc.servedModel; }
+  return acc;
+}
+
+/** 출연진 중 가장 높은 수준 (LEVELS는 top → low 순) */
+function maxLevel_(speakers) {
+  var best = LEVELS.length - 1;
+  (speakers || []).forEach(function (s) {
+    var i = LEVELS.indexOf(s && s.level);
+    if (i >= 0 && i < best) best = i;
+  });
+  return LEVELS[best];
+}
+
+function chunkSchema_(n) {
+  var e = [];
+  for (var i = 0; i < n; i++) e.push(i);
+  return {
+    type: "object",
+    properties: {
+      lines: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: { speaker: { type: "integer", enum: e }, text: { type: "string" } },
+          required: ["speaker", "text"],
+          additionalProperties: false
+        }
+      },
+      next_speaker: { type: "integer", enum: e.slice() }
+    },
+    required: ["lines", "next_speaker"],
+    additionalProperties: false
+  };
+}
+
+function buildChunkInstruction_(ep, K, lastBeat, breakFollows) {
+  var host = ep.speakers[ep.hostIndex];
+  var lang = langName_(ep.language);
+  var beat = beatText_(ep, lastBeat);
+  var out = [];
+  out.push("For this request only, you write the opening segment of the show for the whole cast: conversation lines 1 to " + K + " (" + ep.targetTurns + " conversation turns are planned in total).");
+  out.push("Each line is spoken by one cast member. Write every line in that speaker's own voice, character and level exactly as the cast list and level guide describe (a low-level speaker asks basic questions and may be slightly wrong and get corrected; a top-level speaker gives deep, original insight).");
+  out.push("- Line 1: #" + ep.hostIndex + " " + host.name + " opens the show: greet the listeners, introduce the topic, briefly introduce the cast by name, then ask someone the first question.");
+  if (K > 1) {
+    out.push("- Lines 2 to " + K + ": a natural conversation that follows the outline from the beginning and gets as far as outline point " + (lastBeat + 1) + " (" + oneLine_(beat) + "). React to the previous line and address people by name now and then.");
+    out.push("- Never give the same speaker two lines in a row. Share the lines fairly; the host moderates but does not dominate.");
+  }
+  out.push(breakFollows
+    ? "- Do not wrap up: right after line " + K + " the host takes a short sponsor break, and the conversation continues afterwards."
+    : "- Do not wrap up or close the show; the conversation continues after line " + K + ".");
+  out.push("- Every line follows the writing rules (1 to 3 sentences, at most " + maxCharsFor_(ep.language) + " characters; line 1 may use up to 4 sentences).");
+  out.push("Output JSON only: \"lines\" = exactly " + K + " items in order, each { \"speaker\": cast number, \"text\": the spoken line }; \"next_speaker\" = the cast number of who should speak right after line " + K + " (not the speaker of line " + K + ").");
+  out.push("Output language: " + lang + ".");
+  return out.join("\n");
+}
+
+/**
+ * 첫 구간 한 번 호출 + 저장. → null(만들 줄 없음) /
+ * { conflict: true, usage } / { conflict: false, lines, ep, usage, model, level }
+ */
+function generateChunk_(ep, targetSec) {
+  var n = ep.speakers.length;
+  var T = ep.targetTurns;
+  var h = ep.hostIndex;
+  var firstBreak = Infinity;
+  (ep.adPlan || []).forEach(function (b) {
+    var at = Number(b && b.afterTalk);
+    if (isFinite(at) && at >= 0 && breakLineCount_(b) > 1 && at < firstBreak) firstBreak = at;
+  });
+  var K = Math.min(Math.ceil(targetSec / PREFILL_SEC_PER_LINE), firstBreak, T - 3, PREFILL_CHUNK_MAX_LINES);
+  if (!(K >= 1)) return null;
+
+  var level = maxLevel_(ep.speakers);
+  var cfg = getModelConfig_(level);
+  var lastBeat = beatFor_(K - 1, T, (ep.outline || []).length);
+  var res = callClaude_({
+    model: cfg.model,
+    effort: cfg.effort,
+    system: buildSystemBrief_(ep),
+    blocks: buildTranscriptBlocks_(ep, []).concat([{ type: "text", text: buildChunkInstruction_(ep, K, lastBeat, firstBreak === K) }]),
+    schema: chunkSchema_(n),
+    maxTokens: PREFILL_MAX_TOKENS
+  });
+
+  // 결과 정리: K개까지, 첫 줄은 진행자, 같은 화자 연속이면 앞 줄에 이어 붙임
+  var raw = (res.data && Array.isArray(res.data.lines)) ? res.data.lines : [];
+  var items = [];
+  for (var i = 0; i < raw.length && items.length < K; i++) {
+    var it = raw[i] || {};
+    var sp = toIntOrNull_(it.speaker);
+    if (sp === null || sp < 0 || sp >= n) continue;
+    if (!items.length) sp = h;
+    var text = cleanLine_(it.text, 400, ep.speakers[sp].name);
+    if (!text) continue;
+    var prev = items[items.length - 1];
+    if (prev && prev.sp === sp) {
+      var joined = prev.text + " " + text;
+      if (Array.from(joined).length <= 400) prev.text = joined;
+      continue;
+    }
+    items.push({ sp: sp, text: text });
+  }
+  var lines = items.map(function (x, k) {
+    var s = ep.speakers[x.sp];
+    return {
+      seq: k, kind: "talk", speakerIndex: x.sp, speakerName: s.name, level: s.level,
+      model: cfg.model, text: x.text, nextSpeaker: -1, voice: "", adSlot: "", adId: ""
+    };
+  });
+  for (var j = 0; j < lines.length - 1; j++) lines[j].nextSpeaker = lines[j + 1].speakerIndex;
+  if (lines.length) {
+    lines[lines.length - 1].nextSpeaker = predictNextSpeaker_(ep, lines, toIntOrNull_(res.data ? res.data.next_speaker : null));
+  }
+  var usage = res.usage;
+
+  var commit = withLock_(function () {
+    var t = getTable_(SHEET_EPISODES);
+    var rowNum = findRowById_(t, "id", ep.id);
+    if (!rowNum) throw appError_("NOT_FOUND", "회차를 찾을 수 없습니다.");
+    var base = t.sheet.getRange(rowNum, 1, 1, t.headers.length).getValues()[0];
+    var cur = episodeFromRow_(rowToObj_(t, base));
+    addUsage_(cur.totals, usage);
+    logTokens_(ep.id, "prefill", 0, -1, level, usage, res.stopReason);
+    var ok = lines.length > 0 && cur.lineCount === 0 && cur.status === "live";
+    if (ok) {
+      var tl = getTable_(SHEET_LINES);
+      var now = isoNow_();
+      appendRowsBulk_(tl, lines.map(function (ln) {
+        return buildRow_(tl, {
+          episodeId: ep.id, seq: ln.seq, kind: ln.kind, speakerIndex: ln.speakerIndex, speakerName: ln.speakerName,
+          level: ln.level, model: ln.model, text: ln.text, nextSpeaker: ln.nextSpeaker, voice: ln.voice,
+          adSlot: ln.adSlot, adId: ln.adId, createdAt: now
+        }, null);
+      }));
+      cur.lineCount = lines.length;
+    }
+    cur.updatedAt = isoNow_();
+    t.sheet.getRange(rowNum, 1, 1, t.headers.length).setValues([episodeRowValues_(t, cur, base)]);
+    return { ok: ok, ep: cur };
+  });
+
+  if (!commit.ok && lines.length) return { conflict: true, usage: usage };
+  return { conflict: false, lines: commit.ok ? lines : [], ep: commit.ep, usage: usage, model: cfg.model, level: level };
 }
 
 function countTalk_(lines) {
@@ -1488,7 +1837,7 @@ function buildSystemBrief_(ep) {
   var maxChars = maxCharsFor_(ep.language);
   var host = ep.speakers[ep.hostIndex] || ep.speakers[0];
   var out = [];
-  out.push("You are one of the writers voicing a live podcast episode, one spoken line at a time. Each cast member is written separately; you write only the single next line for the cast member named in the final instruction. Your line is read aloud by a text-to-speech engine.");
+  out.push("You are one of the writers voicing a live podcast episode, one spoken line at a time. Each cast member is written separately; unless the final instruction says otherwise, you write only the single next line, for the cast member named in the final instruction. Every line is read aloud by a text-to-speech engine.");
   out.push("");
   out.push("# SHOW");
   out.push("Title: " + oneLine_(ep.title));
@@ -1498,6 +1847,12 @@ function buildSystemBrief_(ep) {
   out.push("Planned conversation turns: " + ep.targetTurns + " (short sponsor breaks are inserted separately).");
   out.push("Outline (discussion points, in order):");
   (ep.outline || []).forEach(function (o, i) { out.push((i + 1) + ". " + oneLine_(o)); });
+  var research = Array.isArray(ep.research) ? ep.research : [];
+  if (research.length) {
+    out.push("");
+    out.push("# BACKGROUND RESEARCH (checked with a web search while planning this episode)");
+    research.forEach(function (f) { out.push("- " + oneLine_(f)); });
+  }
   out.push("");
   out.push("# CAST");
   ep.speakers.forEach(function (s, i) {
@@ -1515,11 +1870,13 @@ function buildSystemBrief_(ep) {
   out.push("- No stage directions, markdown, emoji, lists, URLs or parentheses.");
   out.push("- Write numbers, dates, units and symbols the way they are spoken in " + lang + " (Korean examples: \"이천이십육 년\", \"삼십 퍼센트\"). Spell out abbreviations.");
   out.push("- Expression tags <laugh>, <sigh>, <breath> only when they truly fit; most turns use none.");
-  out.push("- Never invent specific statistics, quotes or sources. Do not repeat points already made; keep moving forward along the outline.");
+  out.push(research.length
+    ? "- Use the background research when it helps, accurately and in your own words. Beyond it, never invent specific statistics, quotes or sources. Do not repeat points already made; keep moving forward along the outline."
+    : "- Never invent specific statistics, quotes or sources. Do not repeat points already made; keep moving forward along the outline.");
   out.push("- Never mention AI, models, scripts or instructions. Lines marked [AD] in the transcript are sponsor messages, not discussion points.");
   out.push("");
   out.push("# OUTPUT");
-  out.push("Return JSON only: \"text\" = the spoken line; \"next_speaker\" = the number (#) of who should speak next, never yourself, usually the person you just addressed by name.");
+  out.push("Unless the final instruction gives another format, return JSON only: \"text\" = the spoken line; \"next_speaker\" = the number (#) of who should speak next, never yourself, usually the person you just addressed by name.");
   return out.join("\n");
 }
 
@@ -1552,7 +1909,8 @@ function buildInstruction_(ep, turnNo, phase, beat, speakerIndex, guide) {
 // ───────────────────────────── Claude API ─────────────────────────────
 
 /**
- * opts: { model, effort, system, blocks, schema, maxTokens? }
+ * opts: { model, effort, system, blocks, schema, maxTokens?, tools? }
+ * tools(서버 도구, 예: web_search)가 있으면 stop_reason "pause_turn"을 이어서 요청한다.
  * → { data, usage, stopReason }
  */
 function callClaude_(opts) {
@@ -1562,18 +1920,103 @@ function callClaude_(opts) {
   }
   var model = String(opts.model);
   var isHaiku = model.indexOf("claude-haiku") === 0;
+  var messages = [{ role: "user", content: opts.blocks }];
   var body = {
     model: model,
     max_tokens: opts.maxTokens || MAX_TOKENS,
     system: [{ type: "text", text: opts.system, cache_control: { type: "ephemeral" } }],
-    messages: [{ role: "user", content: opts.blocks }],
+    messages: messages,
     output_config: { effort: opts.effort, format: { type: "json_schema", schema: opts.schema } }
   };
+  if (opts.tools && opts.tools.length) body.tools = opts.tools;
   var headers = { "x-api-key": apiKey, "anthropic-version": ANTHROPIC_VERSION };
   if (!isHaiku) {
     headers["anthropic-beta"] = FALLBACK_BETA;
     body.fallbacks = "default";
   }
+
+  var started = Date.now();
+  var acc = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, webSearches: 0 };
+  var fallback = false;
+  var json = null, stop = "";
+  for (var round = 0; ; round++) {
+    json = postClaude_(body, headers);
+    var u = json.usage || {};
+    acc.input += Number(u.input_tokens) || 0;
+    acc.output += Number(u.output_tokens) || 0;
+    acc.cacheRead += Number(u.cache_read_input_tokens) || 0;
+    acc.cacheWrite += Number(u.cache_creation_input_tokens) || 0;
+    var stu = u.server_tool_use || {};
+    acc.webSearches += Number(stu.web_search_requests) || 0;
+    var iterText = "";
+    try { iterText = JSON.stringify(u.iterations || []); } catch (e2) { iterText = ""; }
+    if (iterText.indexOf("fallback_message") >= 0) fallback = true;
+    (Array.isArray(json.content) ? json.content : []).forEach(function (b) { if (b && b.type === "fallback") fallback = true; });
+    stop = String(json.stop_reason || "");
+    if (stop === "pause_turn" && round < PAUSE_TURN_MAX_RESUMES) {
+      // 서버 도구 루프가 멈춤 → 응답을 그대로 assistant 메시지로 붙여 이어서 요청
+      messages.push({ role: "assistant", content: json.content || [] });
+      if (json.container && json.container.id) body.container = json.container.id;
+      continue;
+    }
+    break;
+  }
+  var latencyMs = Date.now() - started;
+
+  if (stop === "refusal") {
+    throw appError_("REFUSED", "모델이 이 요청에 대한 응답을 거절했습니다. 주제나 캐릭터 설정을 바꿔 보세요.");
+  }
+  if (stop === "max_tokens") {
+    throw appError_("CLAUDE_ERROR", "모델 응답이 최대 토큰 한도에서 잘렸습니다.");
+  }
+  if (stop === "pause_turn") {
+    throw appError_("CLAUDE_ERROR", "웹 검색 처리가 너무 길어져 중단되었습니다.");
+  }
+
+  var content = Array.isArray(json.content) ? json.content : [];
+  var data = parseJsonLoose_(finalText_(content));
+  if (!data || typeof data !== "object") data = parseJsonLoose_(allText_(content));
+  if (!data || typeof data !== "object") {
+    throw appError_("CLAUDE_ERROR", "모델 응답 JSON을 해석할 수 없습니다.");
+  }
+
+  var usage = {
+    model: model,
+    servedModel: String(json.model || model),
+    effort: opts.effort,
+    inputTokens: acc.input,
+    outputTokens: acc.output,
+    cacheReadTokens: acc.cacheRead,
+    cacheWriteTokens: acc.cacheWrite,
+    latencyMs: latencyMs,
+    fallback: fallback,
+    webSearches: acc.webSearches
+  };
+  return { data: data, usage: usage, stopReason: stop };
+}
+
+/** 마지막 도구 결과/대체 모델 경계 뒤의 text 블록들 (구조화 출력 JSON) */
+function finalText_(content) {
+  var lastBoundary = -1;
+  for (var i = 0; i < content.length; i++) {
+    var t = content[i] && content[i].type;
+    if (t && t !== "text" && t !== "thinking" && t !== "redacted_thinking") lastBoundary = i;
+  }
+  var s = "";
+  for (var j = lastBoundary + 1; j < content.length; j++) {
+    if (content[j] && content[j].type === "text" && typeof content[j].text === "string") s += content[j].text;
+  }
+  return s;
+}
+
+function allText_(content) {
+  var s = "";
+  content.forEach(function (b) { if (b && b.type === "text" && typeof b.text === "string") s += b.text; });
+  return s;
+}
+
+/** Messages API 1회 요청 (일시 오류 재시도) → 파싱된 응답 JSON */
+function postClaude_(body, headers) {
   var params = {
     method: "post",
     contentType: "application/json",
@@ -1581,8 +2024,6 @@ function callClaude_(opts) {
     payload: JSON.stringify(body),
     muteHttpExceptions: true
   };
-
-  var started = Date.now();
   var resp = null, code = 0, text = "", lastErr = null;
   for (var attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     try {
@@ -1606,7 +2047,6 @@ function callClaude_(opts) {
     }
     Utilities.sleep(wait);
   }
-  var latencyMs = Date.now() - started;
 
   if (code === 0) {
     throw appError_("CLAUDE_ERROR", "Claude API에 연결할 수 없습니다: " + String(lastErr && lastErr.message ? lastErr.message : lastErr).slice(0, 200));
@@ -1621,45 +2061,7 @@ function callClaude_(opts) {
   if (!json || typeof json !== "object") {
     throw appError_("CLAUDE_ERROR", "Claude API 응답을 해석할 수 없습니다.");
   }
-
-  var stop = String(json.stop_reason || "");
-  if (stop === "refusal") {
-    throw appError_("REFUSED", "모델이 이 요청에 대한 응답을 거절했습니다. 주제나 캐릭터 설정을 바꿔 보세요.");
-  }
-  if (stop === "max_tokens") {
-    throw appError_("CLAUDE_ERROR", "모델 응답이 최대 토큰 한도에서 잘렸습니다.");
-  }
-
-  var content = Array.isArray(json.content) ? json.content : [];
-  var joined = "";
-  var hasFallbackBlock = false;
-  content.forEach(function (b) {
-    if (!b) return;
-    if (b.type === "text" && typeof b.text === "string") joined += b.text;
-    if (b.type === "fallback") hasFallbackBlock = true;
-  });
-  var data = parseJsonLoose_(joined);
-  if (!data || typeof data !== "object") {
-    throw appError_("CLAUDE_ERROR", "모델 응답 JSON을 해석할 수 없습니다.");
-  }
-
-  var u = json.usage || {};
-  var iterText = "";
-  try { iterText = JSON.stringify(u.iterations || []); } catch (e2) { iterText = ""; }
-  var fallback = hasFallbackBlock || iterText.indexOf("fallback_message") >= 0;
-
-  var usage = {
-    model: model,
-    servedModel: String(json.model || model),
-    effort: opts.effort,
-    inputTokens: Number(u.input_tokens) || 0,
-    outputTokens: Number(u.output_tokens) || 0,
-    cacheReadTokens: Number(u.cache_read_input_tokens) || 0,
-    cacheWriteTokens: Number(u.cache_creation_input_tokens) || 0,
-    latencyMs: latencyMs,
-    fallback: fallback
-  };
-  return { data: data, usage: usage, stopReason: stop };
+  return json;
 }
 
 function headerValue_(resp, name) {
@@ -2232,6 +2634,7 @@ function episodeFromRow_(o) {
   var speakers = sanitizeStoredSpeakers_(parseJsonCell_(o.speakersJson, []));
   var outline = parseJsonCell_(o.outlineJson, []);
   var adPlan = parseJsonCell_(o.adPlanJson, []);
+  var research = parseJsonCell_(o.researchJson, []);
   var hostIndex = toIntDef_(o.hostIndex, 0);
   if (hostIndex < 0 || hostIndex >= speakers.length) hostIndex = 0;
   var targetTurns = toIntDef_(o.targetTurns, 28);
@@ -2257,7 +2660,8 @@ function episodeFromRow_(o) {
       cacheReadTokens: Number(o.cacheReadTokens) || 0,
       cacheWriteTokens: Number(o.cacheWriteTokens) || 0
     },
-    reuseCount: toIntDef_(o.reuseCount, 0)
+    reuseCount: toIntDef_(o.reuseCount, 0),
+    research: Array.isArray(research) ? research.map(function (x) { return String(x); }) : []
   };
 }
 
@@ -2282,7 +2686,8 @@ function episodeRowValues_(t, ep, base) {
     outputTokens: ep.totals.outputTokens,
     cacheReadTokens: ep.totals.cacheReadTokens,
     cacheWriteTokens: ep.totals.cacheWriteTokens,
-    reuseCount: ep.reuseCount || 0
+    reuseCount: ep.reuseCount || 0,
+    researchJson: JSON.stringify(ep.research || [])
   };
   return buildRow_(t, rec, base);
 }
@@ -2430,7 +2835,8 @@ function logTokens_(episodeId, kind, seq, speakerIndex, level, usage, stopReason
       cacheWriteTokens: u ? u.cacheWriteTokens : 0,
       stopReason: stopReason || "",
       latencyMs: u ? u.latencyMs : 0,
-      fallback: u ? !!u.fallback : false
+      fallback: u ? !!u.fallback : false,
+      webSearches: u ? (Number(u.webSearches) || 0) : 0
     };
     t.sheet.appendRow(buildRow_(t, rec, null));
   } catch (err) {

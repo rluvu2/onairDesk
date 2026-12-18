@@ -63,10 +63,12 @@ const DEFAULT_SETTINGS = Object.freeze({
   ttsSpeed: 1.05,
   ttsSteps: "auto",
   overlapMs: 120,
+  prefillSeconds: 210,
+  webSearch: true,
   adsEnabled: true,
   adBreaks: "auto",
   reuseEnabled: true,
-  reuseThreshold: 0.6,
+  reuseThreshold: 0.85,
 });
 
 const STORAGE_KEYS = Object.freeze({ conn: "onair.conn", cast: "onair.cast", topic: "onair.topic" });
@@ -81,10 +83,12 @@ const STATUS_LABELS = Object.freeze({
   error: "오류",
 });
 
-// 백프레셔 / 타이밍
-const BUFFER_LIMIT_SEC = 45;
-const MAX_UNPLAYED_LINES = 5;
+// 백프레셔 / 타이밍 (첫 구간을 넉넉히 받은 뒤에도 그만큼 앞서 가도록 여유를 둔다)
+const BUFFER_LIMIT_SEC = 90;
+const MAX_UNPLAYED_LINES = 8;
 const BACKPRESSURE_POLL_MS = 300;
+// 첫 구간 일괄 생성(prefill) 요청이 일시 오류로 실패했을 때 다시 시도하는 횟수
+const PREFILL_RETRIES = 1;
 const TURN_RETRIES = 2;
 const LOG_LIMIT = 200;
 const TOAST_MS = 4200;
@@ -361,6 +365,9 @@ function normalizeSettings(raw) {
   }
   const ov = toNumber(raw.overlapMs, NaN);
   if (Number.isFinite(ov) && ov >= 0 && ov <= 400) s.overlapMs = ov;
+  const pf = toNumber(raw.prefillSeconds, NaN);
+  if (Number.isFinite(pf) && pf >= 0 && pf <= 300) s.prefillSeconds = Math.round(pf);
+  s.webSearch = toBool(raw.webSearch, DEFAULT_SETTINGS.webSearch);
   s.adsEnabled = toBool(raw.adsEnabled, DEFAULT_SETTINGS.adsEnabled);
   if (raw.adBreaks === "auto") s.adBreaks = "auto";
   else {
@@ -386,6 +393,19 @@ function adsLabel(s) {
   return `켬 · ${s.adBreaks}회`;
 }
 
+// 초 → "약 3분 30초" (첫 구간 표시용)
+function durationLabel(sec) {
+  const total = Math.max(0, Math.round(Number(sec) || 0));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m === 0) return `약 ${s}초`;
+  return s ? `약 ${m}분 ${s}초` : `약 ${m}분`;
+}
+
+function prefillLabel(s) {
+  return s.prefillSeconds > 0 ? `${durationLabel(s.prefillSeconds)} 먼저 생성` : "끔";
+}
+
 function renderStudioInfo() {
   if (!dom.studioInfo) return;
   const s = state.settings;
@@ -393,6 +413,8 @@ function renderStudioInfo() {
     ["언어", langLabel(s.language)],
     ["톤", TONE_LABELS[s.tone] || s.tone],
     ["길이", `${s.targetTurns}턴`],
+    ["첫 구간", prefillLabel(s)],
+    ["웹 검색", s.webSearch ? "켬 · 기획 때 자료 조사" : "끔"],
     ["광고", adsLabel(s)],
     ["재사용", s.reuseEnabled ? `켬 · 기준 ${s.reuseThreshold}` : "끔"],
   ];
@@ -871,6 +893,7 @@ function normalizeEpisode(raw) {
     hostIndex: hostIdx >= 0 && hostIdx < speakers.length ? hostIdx : 0,
     speakers,
     outline: Array.isArray(ep.outline) ? ep.outline.map((o) => String(o ?? "")) : [],
+    research: Array.isArray(ep.research) ? ep.research.map((r) => String(r ?? "").trim()).filter(Boolean) : [],
     lineCount: toInt(ep.lineCount, 0),
     totals: ep.totals && typeof ep.totals === "object" ? ep.totals : null,
   };
@@ -1182,7 +1205,7 @@ function isRunActive(run) {
   return !!run && !run.aborted && state.run === run;
 }
 
-function showPlaceholder(run, speakerIndex, seq) {
+function showPlaceholder(run, speakerIndex, seq, label = "") {
   clearPlaceholder(run);
   const program = run.program;
   const sp = program && speakerIndex >= 0 ? program.speakers[speakerIndex] : null;
@@ -1194,7 +1217,7 @@ function showPlaceholder(run, speakerIndex, seq) {
   const meta = el("div", "line-meta");
   if (Number.isInteger(seq)) meta.append(el("span", "line-seq", `#${pad2(seq + 1)}`));
   meta.append(el("span", "line-speaker", sp ? sp.name : "광고"));
-  const p = el("p", "line-text", sp ? `${sp.name} · 생각 중` : "광고 준비 중");
+  const p = el("p", "line-text", label || (sp ? `${sp.name} · 생각 중` : "광고 준비 중"));
   div.append(meta, p);
   dom.transcript.append(div);
   run.placeholder = div;
@@ -1615,6 +1638,7 @@ async function runLive(run, data) {
   refreshStrips();
   setTokenMeter(data.totals || null);
   logUsage(data.usage, "기획");
+  logResearch(program.episode, data.usage);
   setTurnCounter(0, program.plannedLines);
   run.statusText = "방송 중";
   state.library.stale = true;
@@ -1623,7 +1647,16 @@ async function runLive(run, data) {
 
   let failed = null;
   try {
-    await liveGenerationLoop(run);
+    // 1) 첫 구간(약 3~4분 분량)을 한 번에 받아 버퍼를 넉넉히 쌓은 뒤 출발
+    let start = { nextSeq: 0, expected: program.hostIndex, done: false };
+    if (toNumber(state.settings.prefillSeconds, 0) > 0) {
+      const pre = await runPrefill(run);
+      if (!isRunActive(run)) return;
+      if (pre) start = pre;
+    }
+    // 2) 이후는 한 줄씩 생성 (백프레셔로 재생보다 앞서 감)
+    if (start.done) run.generationDone = true;
+    else await liveGenerationLoop(run, start.nextSeq, start.expected);
   } catch (err) {
     failed = err;
   }
@@ -1671,10 +1704,121 @@ function logUsage(usage, label) {
   }
 }
 
-async function liveGenerationLoop(run) {
+// 기획 단계 웹 검색 결과(배경 자료) 기록
+function logResearch(episode, usage) {
+  const facts = episode && Array.isArray(episode.research) ? episode.research : [];
+  const searches = usage && typeof usage === "object" ? toInt(usage.webSearches, 0) : 0;
+  if (!facts.length) {
+    if (state.settings.webSearch) addLog("info", "기획: 웹 검색 자료 없이 진행합니다.");
+    return;
+  }
+  addLog("info", `기획: 웹 검색 ${searches || "?"}회로 배경 자료 ${facts.length}개를 모았습니다.`);
+  facts.forEach((f, i) => addLog("info", `  자료 ${i + 1}. ${f}`));
+}
+
+// 첫 구간 일괄 생성(prefill) 줄들을 화면/재생 큐에 올린다
+function acceptPrefillLines(run, data) {
   const program = run.program;
-  let seq = 0;
-  let expected = program.hostIndex;
+  const raw = Array.isArray(data.lines) ? data.lines : [];
+  const beats = Array.isArray(data.beats) ? data.beats : [];
+  const items = raw
+    .map((l, i) => ({ line: normalizeLine(l, i), beat: toInt(beats[i], -1) }))
+    .sort((a, b) => a.line.seq - b.line.seq);
+  let first = null;
+  let last = null;
+  for (const it of items) {
+    if (program.bySeq.has(it.line.seq)) {
+      last = it;
+      continue;
+    }
+    const entry = appendEntry(program, it.line);
+    entry.beat = it.beat;
+    if (!first) first = entry;
+    last = it;
+    scheduleEntry(run, entry);
+  }
+  if (first) followNewest(first.el); // 재생은 첫 줄부터 → 화면도 첫 줄에 맞춤
+  if (last) {
+    if (last.beat >= 0) setCurrentBeat(last.beat);
+    setTurnCounter(last.line.seq + 1, program.plannedLines);
+  }
+  return last ? last.line : null;
+}
+
+/**
+ * 첫 구간 일괄 생성: 방송 시작 전에 약 3~4분 분량을 한 번에 받아 둔다.
+ * 반환: { nextSeq, expected, done } (그 뒤는 한 줄씩 생성) 또는 null(처음부터 한 줄씩 생성).
+ */
+async function runPrefill(run) {
+  const program = run.program;
+  const target = toNumber(state.settings.prefillSeconds, 0);
+  const host = program.speakers[program.hostIndex];
+  const label = `${host ? host.name : "진행자"} · 첫 구간 준비 중 (${durationLabel(target)} 분량)`;
+  const t0 = performance.now();
+  const tick = () => {
+    if (!isRunActive(run)) return;
+    run.statusText = `첫 구간 준비 중 · ${Math.round((performance.now() - t0) / 1000)}초`;
+    renderStatus();
+  };
+  showPlaceholder(run, program.hostIndex, 0, label);
+  tick();
+  const timer = setInterval(tick, 1000);
+  addLog("info", `첫 구간 ${durationLabel(target)} 분량을 먼저 만듭니다 (출연진 중 가장 높은 수준 모델이 한 번에 작성).`);
+
+  let data = null;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        data = await gas.prefill(run.episodeId, 0);
+        break;
+      } catch (err) {
+        if (!isRunActive(run)) return null;
+        // 빠른 일시 오류(네트워크·비정상 응답)만 다시 시도. 서버는 멱등이라 저장된 줄은 그대로 돌려준다.
+        const quickTransient = err instanceof GasError && (err.code === "NETWORK" || err.code === "BAD_RESPONSE");
+        if (attempt < PREFILL_RETRIES && quickTransient) {
+          addLog("warn", `첫 구간 요청 재시도: ${describeError(err)}`);
+          await abortableSleep(1500, run);
+          if (!isRunActive(run)) return null;
+          continue;
+        }
+        addLog("warn", `첫 구간 일괄 생성 실패 → 한 줄씩 생성으로 진행합니다: ${describeError(err)}`);
+        return null;
+      }
+    }
+  } finally {
+    clearInterval(timer);
+    if (isRunActive(run)) clearPlaceholder(run);
+  }
+  if (!isRunActive(run)) return null;
+  if (!data || typeof data !== "object") return null;
+
+  if (data.totals) setTokenMeter(data.totals);
+  logUsage(data.usage, "첫 구간");
+  const planned = toInt(data.plannedLines, 0);
+  if (planned > 0) program.plannedLines = planned;
+
+  const lastLine = acceptPrefillLines(run, data);
+  if (!lastLine) return null; // 받은 줄이 없으면 처음부터 한 줄씩
+
+  const secs = Math.round((performance.now() - t0) / 1000);
+  const count = Array.isArray(data.lines) ? data.lines.length : 0;
+  const chunk = data.chunk && typeof data.chunk === "object" ? data.chunk : null;
+  const how = chunk
+    ? `${modelLabelFor(chunk.model) || levelModelLabel(chunk.level) || "최고 수준 모델"}이 한 번에 ${toInt(chunk.lines, 0)}줄${count > toInt(chunk.lines, 0) ? ` + 이어서 ${count - toInt(chunk.lines, 0)}줄` : ""}`
+    : "한 줄씩 생성";
+  addLog("info", `첫 구간 준비 완료: ${count}줄 · ${durationLabel(toNumber(data.seconds, 0))} 분량 (${how}, ${secs}초 소요)`);
+  if (data.reason === "error" && data.error) {
+    addLog("warn", `첫 구간 생성 중 오류로 여기서 멈췄습니다 — 다음 줄부터 이어서 생성합니다: ${data.error.message || data.error.code || ""}`);
+  }
+  run.statusText = "방송 중";
+  renderStatus();
+  return { nextSeq: lastLine.seq + 1, expected: toInt(data.nextSpeaker, -1), done: data.done === true };
+}
+
+async function liveGenerationLoop(run, startSeq = 0, startExpected = null) {
+  const program = run.program;
+  let seq = Math.max(0, toInt(startSeq, 0));
+  let expected = Number.isInteger(startExpected) ? startExpected : program.hostIndex;
   let mismatches = 0;
 
   while (isRunActive(run)) {
@@ -1779,7 +1923,39 @@ async function runReuse(run, data) {
   );
 
   const beats = assignBeats(lines, program.episode.outline.length);
-  for (let i = 0; i < lines.length; i++) {
+
+  // 라이브와 같은 연출: 첫 구간(약 3~4분 분량)은 '첫 구간 준비 중' 뒤에 한 번에 등장 (짧게만 기다림)
+  let i = 0;
+  const target = toNumber(state.settings.prefillSeconds, 0);
+  if (target > 0) {
+    let acc = 0;
+    let n = 0;
+    while (n < lines.length && n < 40 && acc < target) {
+      acc += estimateSeconds(lines[n].text, program.lang);
+      n += 1;
+    }
+    if (n > 0) {
+      const host = program.speakers[program.hostIndex];
+      showPlaceholder(run, program.hostIndex, 0, `${host ? host.name : "진행자"} · 첫 구간 준비 중 (${durationLabel(target)} 분량)`);
+      await abortableSleep(Math.min(3000, 800 + n * 150), run);
+      clearPlaceholder(run);
+      if (!isRunActive(run)) return;
+      let first = null;
+      for (; i < n; i++) {
+        const line = lines[i];
+        if (program.bySeq.has(line.seq)) continue;
+        const entry = appendEntry(program, line);
+        entry.beat = beats[i];
+        if (!first) first = entry;
+        scheduleEntry(run, entry);
+      }
+      if (first) followNewest(first.el);
+      if (beats[n - 1] >= 0) setCurrentBeat(beats[n - 1]);
+      setTurnCounter(n, lines.length);
+    }
+  }
+
+  for (; i < lines.length; i++) {
     if (!(await waitForBufferRoom(run))) break;
     const line = lines[i];
     const expected = line.kind === "ad" && line.speakerIndex < 0 ? -1 : line.speakerIndex;
@@ -1968,7 +2144,7 @@ async function loadLibrary() {
     dom.libraryEmpty.textContent = "불러오는 중…";
   }
   try {
-    const data = await gas.list(100);
+    const data = await gas.list(500);
     state.library.episodes = data && Array.isArray(data.episodes) ? data.episodes.filter((e) => e && typeof e === "object") : [];
     state.library.loaded = true;
     state.library.stale = false;
