@@ -48,6 +48,7 @@
         <div id="engineProgress" class="meter" role="progressbar" aria-label="음성 모델 로딩 진행률" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <div id="engineProgressFill" class="meter-fill" style="width: 0%"></div>
         </div>
+        <button id="btnLoadModel" type="button" class="btn engine-load" hidden>음성 모델 받기 (약 400MB)</button>
       </div>
 
       <div class="header-tokens" aria-label="토큰 사용량">
@@ -85,31 +86,78 @@
 
       <section id="paneProduce" class="pane" role="tabpanel" aria-labelledby="tabProduce">
         <form id="briefForm" class="brief-form" novalidate>
-          <div class="field field-topic">
-            <label class="field-label" for="inputTopic">주제</label>
-            <textarea id="inputTopic" name="topic" rows="4" maxlength="500" required
-                      placeholder="예: 동네 빵집이 대형 프랜차이즈 사이에서 살아남는 법"></textarea>
-            <span class="field-help">최대 500자. 화자 설정은 오른쪽 채널 스트립에서 바꿀 수 있습니다.</span>
-          </div>
+          <!-- 단계 표시: ① 주제 → ② 인원·길이 → ③ 화자 -->
+          <ol id="wizardSteps" class="wizard-steps" aria-label="방송 준비 단계">
+            <li class="is-current"><button type="button" class="wizard-step-btn btn-plain" data-step="1" aria-current="step"><span class="step-num">1</span><span class="step-label">주제</span></button></li>
+            <li><button type="button" class="wizard-step-btn btn-plain" data-step="2"><span class="step-num">2</span><span class="step-label">인원·길이</span></button></li>
+            <li><button type="button" class="wizard-step-btn btn-plain" data-step="3"><span class="step-num">3</span><span class="step-label">화자</span></button></li>
+          </ol>
 
-          <div class="field">
-            <span class="field-label" id="segSpeakersLabel">출연 인원</span>
-            <div id="segSpeakers" class="seg" role="group" aria-labelledby="segSpeakersLabel">
-              <button type="button" data-count="2" aria-pressed="false">2명</button>
-              <button type="button" data-count="3" class="is-active" aria-pressed="true">3명</button>
-              <button type="button" data-count="4" aria-pressed="false">4명</button>
+          <fieldset id="wizard" class="wizard">
+            <legend class="visually-hidden">방송 준비</legend>
+
+            <div id="stepTopic" class="wizard-panel" data-step="1">
+              <label class="wizard-title" for="inputTopic">어떤 이야기를 들어볼까요?</label>
+              <textarea id="inputTopic" name="topic" rows="4" maxlength="500"
+                        placeholder="예: 동네 빵집이 대형 프랜차이즈 사이에서 살아남는 법"></textarea>
+              <span class="field-help">최대 500자 · 예시를 눌러도 됩니다</span>
+              <div id="topicExamples" class="topic-chips" role="group" aria-label="예시 주제"></div>
+              <div class="wizard-nav">
+                <button id="btnTopicNext" type="button" class="btn btn-next">다음</button>
+              </div>
             </div>
-          </div>
 
-          <div class="field">
-            <span class="field-label">스튜디오 설정</span>
+            <div id="stepCount" class="wizard-panel" data-step="2" hidden>
+              <span class="wizard-title" id="segSpeakersLabel">몇 명이 이야기할까요?</span>
+              <div id="segSpeakers" class="seg seg-count" role="group" aria-labelledby="segSpeakersLabel">
+                <button type="button" data-count="2" aria-pressed="false">2명</button>
+                <button type="button" data-count="3" class="is-active" aria-pressed="true">3명</button>
+                <button type="button" data-count="4" aria-pressed="false">4명</button>
+                <button type="button" data-count="5" aria-pressed="false">5명</button>
+                <button type="button" data-count="6" aria-pressed="false">6명</button>
+              </div>
+              <p id="castPreview" class="cast-preview"></p>
+              <div class="length-field">
+                <label class="wizard-title" for="inputMinutes">방송 길이 (분)</label>
+                <div class="length-row">
+                  <input id="inputMinutes" type="number" name="minutes" min="3" step="1" inputmode="numeric" value="20" enterkeyhint="next" aria-describedby="lengthPreview">
+                  <span class="length-unit" aria-hidden="true">분</span>
+                </div>
+                <p id="lengthPreview" class="length-preview"></p>
+              </div>
+              <div class="wizard-nav">
+                <button id="btnCountPrev" type="button" class="btn btn-prev">이전</button>
+                <button id="btnCountNext" type="button" class="btn btn-next">다음</button>
+              </div>
+            </div>
+
+            <div id="stepCast" class="wizard-panel" data-step="3" hidden>
+              <span class="wizard-title">누가 출연하나요?</span>
+              <span class="field-help">화자를 눌러 정하세요. 이름을 비우면 주제에 맞게 지어 드려요.</span>
+              <ul id="castList" class="cast-list" aria-label="출연진"></ul>
+              <div class="wizard-nav">
+                <button id="btnCastPrev" type="button" class="btn btn-prev">이전</button>
+                <button id="btnOnAir" type="submit" class="btn btn-onair">ON AIR</button>
+              </div>
+            </div>
+          </fieldset>
+
+          <details id="studioBox" class="studio-box">
+            <summary><span class="studio-box-label">방송 설정</span><span id="studioSummary" class="studio-summary"></span></summary>
             <dl id="studioInfo" class="studio-info" aria-label="운영자 스튜디오 설정"></dl>
-            <span class="field-help">언어·톤·길이·광고는 운영자가 시트에서 관리합니다.</span>
-          </div>
+            <span class="field-help">언어·톤·음성·광고는 운영자가 시트에서 관리합니다.</span>
+          </details>
 
-          <button id="btnOnAir" type="submit" class="btn btn-onair">ON AIR</button>
-          <p id="briefHint" class="brief-hint" aria-live="polite">주제를 입력하고 화자를 설정한 뒤 ON AIR를 누르세요.</p>
+          <p id="briefHint" class="brief-hint" aria-live="polite">① 방송 주제를 적거나 예시를 고른 뒤 [다음]을 누르세요.</p>
         </form>
+        <datalist id="roleSuggestions">
+          <option value="진행자"></option>
+          <option value="공동 진행자"></option>
+          <option value="전문가"></option>
+          <option value="게스트"></option>
+          <option value="비평가"></option>
+          <option value="일반인"></option>
+        </datalist>
       </section>
 
       <section id="paneLibrary" class="pane" role="tabpanel" aria-labelledby="tabLibrary" hidden>
@@ -130,8 +178,13 @@
           <span id="programMode" class="mode-badge">STANDBY</span>
           <span id="adLamp" class="ad-lamp" role="img" aria-label="광고 표시등">AD</span>
         </div>
-        <h2 id="programTitle" class="program-title">대기 중</h2>
-        <p id="programTopic" class="program-topic">주제를 입력하고 방송을 시작하거나, 저장된 에피소드를 불러오세요.</p>
+        <div class="program-main">
+          <canvas id="programCover" class="program-cover" width="176" height="176" hidden role="img" aria-label="회차 표지"></canvas>
+          <div class="program-text">
+            <h2 id="programTitle" class="program-title">대기 중</h2>
+            <p id="programTopic" class="program-topic">왼쪽에서 주제와 출연진을 정해 방송을 시작하거나, 저장된 에피소드를 불러오세요.</p>
+          </div>
+        </div>
         <div class="outline-panel">
           <span class="panel-label">RUNDOWN</span>
           <ol id="outlineList" class="outline-list" aria-label="회차 아웃라인"></ol>
@@ -147,22 +200,11 @@
 
       <div class="transport" role="group" aria-label="재생 조작">
         <div class="transport-buttons">
-          <button id="btnPlay" type="button" class="btn btn-transport" disabled aria-label="재생">
-            <svg class="icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M4 2.5v11l9-5.5z" fill="currentColor"/></svg>
-            <span class="btn-text">재생</span>
-          </button>
-          <button id="btnPause" type="button" class="btn btn-transport" disabled aria-label="일시정지">
-            <svg class="icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M3.5 2.5h3v11h-3zM9.5 2.5h3v11h-3z" fill="currentColor"/></svg>
-            <span class="btn-text">일시정지</span>
-          </button>
-          <button id="btnStop" type="button" class="btn btn-transport" disabled aria-label="정지">
-            <svg class="icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M3 3h10v10H3z" fill="currentColor"/></svg>
-            <span class="btn-text">정지</span>
-          </button>
-          <button id="btnExport" type="button" class="btn btn-transport" disabled aria-label="WAV 내보내기">
-            <svg class="icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M7 1.5h2v7.2l2.6-2.6 1.4 1.4L8 12.5 3 7.5l1.4-1.4L7 8.7zM2 13h12v1.5H2z" fill="currentColor"/></svg>
-            <span class="btn-text">WAV</span>
-          </button>
+          <button id="btnPlay" type="button" class="btn btn-transport" disabled aria-label="재생"><span class="btn-text">재생</span></button>
+          <button id="btnPause" type="button" class="btn btn-transport" disabled aria-label="일시정지"><span class="btn-text">일시정지</span></button>
+          <button id="btnStop" type="button" class="btn btn-transport" disabled aria-label="정지"><span class="btn-text">정지</span></button>
+          <button id="btnExport" type="button" class="btn btn-transport" disabled aria-label="WAV 내보내기"><span class="btn-text">WAV</span></button>
+          <button id="btnWakeLock" type="button" class="btn btn-transport btn-wake" aria-pressed="false" hidden><span class="btn-text">화면 켜둠</span></button>
         </div>
         <div class="transport-status">
           <span id="transportStatus" class="transport-text" aria-live="polite">대기</span>
@@ -193,32 +235,23 @@
 
   <!-- 접속 다이얼로그 -->
   <dialog id="connectDialog" class="connect-dialog" aria-labelledby="connectDialogTitle">
-    <form id="connectForm" method="dialog" class="connect-form">
-      <h2 id="connectDialogTitle" class="dialog-title">스튜디오 접속</h2>
-      <p class="dialog-desc">운영자에게 받은 접속 PIN을 입력하세요. 접속 정보는 이 브라우저에만 저장됩니다.</p>
+    <form id="connectForm" method="dialog" class="connect-form" novalidate>
+      <h2 id="connectDialogTitle" class="dialog-title">스튜디오 입장</h2>
+      <p class="dialog-desc">접속 PIN을 입력하세요.</p>
 
-      <label id="connUrlField" class="field">
+      <label id="connUrlField" class="field" hidden>
         <span class="field-label">GAS 웹 앱 URL</span>
         <input id="connGasUrl" type="url" name="gasUrl" inputmode="url" autocomplete="url" spellcheck="false"
                placeholder="https://script.google.com/macros/s/…/exec">
       </label>
 
-      <label class="field">
-        <span class="field-label">접속 PIN</span>
-        <input id="connPin" type="password" name="pin" autocomplete="current-password" spellcheck="false">
-      </label>
-
-      <div class="connect-test">
-        <button id="btnTestConnection" type="button" class="btn btn-small">연결 테스트</button>
-        <span id="connectionResult" class="connection-result" aria-live="polite"></span>
+      <div class="conn-row">
+        <label class="visually-hidden" for="connPin">접속 PIN</label>
+        <input id="connPin" type="password" name="pin" autocomplete="current-password" spellcheck="false"
+               placeholder="PIN" enterkeyhint="go">
+        <button id="btnEnter" type="submit" class="btn btn-enter">입장</button>
       </div>
-
-      <div class="connect-actions">
-        <button id="btnClearCache" type="button" class="btn btn-small btn-ghost" title="브라우저에 저장된 음성 모델 파일을 삭제합니다">모델 캐시 삭제</button>
-        <span class="connect-actions-spacer" aria-hidden="true"></span>
-        <button id="btnCloseConnection" type="submit" value="cancel" formnovalidate class="btn btn-small btn-ghost">닫기</button>
-        <button id="btnSaveConnection" type="submit" value="save" class="btn btn-small btn-primary">저장</button>
-      </div>
+      <p id="connectionResult" class="connection-result" role="status" aria-live="polite"></p>
     </form>
   </dialog>
 
