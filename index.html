@@ -37,7 +37,8 @@
     </div>
   </noscript>
 
-  <div class="desk">
+  <!-- data-view: setup = 설정 화면(헤더 + 단계 입력), console = 방송 화면(헤더 + 콘솔 + 로그) -->
+  <div class="desk" data-view="setup">
     <!-- 헤더: ON AIR 램프, 시계, 엔진 상태, 토큰 미터, 접속 -->
     <header class="desk-header">
       <span class="screw screw-tl" aria-hidden="true"></span>
@@ -94,20 +95,16 @@
       </div>
     </header>
 
-    <!-- 사이드바: 제작 / 다시 듣기 -->
-    <aside class="desk-side" aria-label="제작 및 라이브러리">
-      <div class="tabs" role="tablist" aria-label="작업 선택">
-        <button id="tabProduce" type="button" class="tab" role="tab" aria-selected="true" aria-controls="paneProduce">제작</button>
-        <button id="tabLibrary" type="button" class="tab" role="tab" aria-selected="false" aria-controls="paneLibrary" tabindex="-1">다시 듣기</button>
-      </div>
-
-      <section id="paneProduce" class="pane" role="tabpanel" aria-labelledby="tabProduce">
+    <!-- 설정 화면: 단계 입력 (방송이 시작되면 숨김) -->
+    <aside class="desk-side" aria-label="방송 준비">
+      <section id="paneProduce" class="pane">
         <form id="briefForm" class="brief-form" novalidate>
-          <!-- 단계 표시: ① 주제 → ② 인원·길이 → ③ 화자 -->
+          <!-- 단계 표시: ① 주제 → ② 인원·길이 → ③ 화자 → ④ 확인 -->
           <ol id="wizardSteps" class="wizard-steps" aria-label="방송 준비 단계">
             <li class="is-current"><button type="button" class="wizard-step-btn btn-plain" data-step="1" aria-current="step"><span class="step-num">1</span><span class="step-label">주제</span></button></li>
             <li><button type="button" class="wizard-step-btn btn-plain" data-step="2"><span class="step-num">2</span><span class="step-label">인원·길이</span></button></li>
             <li><button type="button" class="wizard-step-btn btn-plain" data-step="3"><span class="step-num">3</span><span class="step-label">화자</span></button></li>
+            <li><button type="button" class="wizard-step-btn btn-plain" data-step="4"><span class="step-num">4</span><span class="step-label">확인</span></button></li>
           </ol>
 
           <fieldset id="wizard" class="wizard">
@@ -119,6 +116,12 @@
                         placeholder="예: 동네 빵집이 대형 프랜차이즈 사이에서 살아남는 법"></textarea>
               <span class="field-help">최대 500자 · 예시를 눌러도 됩니다</span>
               <div id="topicExamples" class="topic-chips" role="group" aria-label="예시 주제"></div>
+              <!-- 주제 추천: 비슷한 주제로 이미 만든 방송 (제목·주제만, 출연진 없음) -->
+              <div id="topicMatches" class="topic-matches" hidden>
+                <p class="topic-matches-title" id="topicMatchesTitle">비슷한 주제로 만든 방송이 있어요</p>
+                <p class="topic-matches-help">눌러서 바로 듣거나, 아래 [새로 만들기]로 새 방송을 만드세요.</p>
+                <ul id="topicMatchList" class="topic-match-list" aria-labelledby="topicMatchesTitle"></ul>
+              </div>
               <div class="wizard-nav">
                 <button id="btnTopicNext" type="button" class="btn btn-next">다음</button>
               </div>
@@ -154,6 +157,15 @@
               <ul id="castList" class="cast-list" aria-label="출연진"></ul>
               <div class="wizard-nav">
                 <button id="btnCastPrev" type="button" class="btn btn-prev">이전</button>
+                <button id="btnCastNext" type="button" class="btn btn-next">다음</button>
+              </div>
+            </div>
+
+            <div id="stepReview" class="wizard-panel" data-step="4" hidden>
+              <span class="wizard-title">이대로 방송할까요?</span>
+              <dl id="reviewList" class="review-list" aria-label="방송 내용 확인"></dl>
+              <div class="wizard-nav">
+                <button id="btnReviewPrev" type="button" class="btn btn-prev">이전</button>
                 <button id="btnOnAir" type="submit" class="btn btn-onair">ON AIR</button>
               </div>
             </div>
@@ -176,30 +188,21 @@
           <option value="일반인"></option>
         </datalist>
       </section>
-
-      <section id="paneLibrary" class="pane" role="tabpanel" aria-labelledby="tabLibrary" hidden>
-        <div class="library-toolbar">
-          <label class="visually-hidden" for="librarySearch">에피소드 검색</label>
-          <input id="librarySearch" type="search" class="library-search" placeholder="제목·주제·출연진 검색" autocomplete="off">
-          <button id="btnRefreshLibrary" type="button" class="btn btn-small">새로고침</button>
-        </div>
-        <ul id="episodeList" class="episode-list" aria-label="저장된 에피소드"></ul>
-        <p id="libraryEmpty" class="library-empty">저장된 에피소드가 없습니다.</p>
-      </section>
     </aside>
 
     <!-- 메인 콘솔 -->
     <main class="desk-main">
       <section class="program" aria-label="프로그램 정보">
         <div class="program-head">
+          <button id="btnBackSetup" type="button" class="btn btn-small btn-back" hidden>새 방송</button>
           <span id="programMode" class="mode-badge">STANDBY</span>
           <span id="adLamp" class="ad-lamp" role="img" aria-label="광고 표시등">AD</span>
         </div>
         <div class="program-main">
           <canvas id="programCover" class="program-cover" width="176" height="176" hidden role="img" aria-label="회차 표지"></canvas>
           <div class="program-text">
-            <h2 id="programTitle" class="program-title">대기 중</h2>
-            <p id="programTopic" class="program-topic">왼쪽에서 주제와 출연진을 정해 방송을 시작하거나, 저장된 에피소드를 불러오세요.</p>
+            <h2 id="programTitle" class="program-title" tabindex="-1">대기 중</h2>
+            <p id="programTopic" class="program-topic">방송을 준비하고 있습니다.</p>
           </div>
         </div>
         <div class="outline-panel">

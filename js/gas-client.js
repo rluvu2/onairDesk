@@ -278,4 +278,10 @@ export class GasClient {
   load(episodeId) {
     return this.request("load", { episodeId }, { timeoutMs: 60000 });
   }
+
+  /** 주제 추천: 비슷한 주제로 만든 완성 회차 (제목·주제·길이만, 출연진 없음) */
+  suggest(topic, limit = 3) {
+    const n = Math.min(5, Math.max(1, Math.floor(Number(limit) || 3)));
+    return this.request("suggest", { topic: String(topic || ""), limit: n }, { timeoutMs: 20000, retries: 1 });
+  }
 }

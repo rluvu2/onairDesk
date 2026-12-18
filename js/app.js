@@ -2,7 +2,7 @@ import { GAS_URL } from "./config.js";
 import { GasClient, GasError } from "./gas-client.js";
 import { TTSManager } from "./tts-manager.js";
 import { AudioEngine } from "./audio-engine.js";
-import { drawCover, coverDataUrl, coverDataUrlAsync } from "./cover-art.js";
+import { drawCover, coverDataUrlAsync } from "./cover-art.js";
 
 /* =========================================================================
  * ON AIR DESK — 앱 오케스트레이션
@@ -67,8 +67,16 @@ const TOPIC_EXAMPLES = Object.freeze([
 const STEP_HINTS = Object.freeze({
   1: "① 방송 주제를 적거나 예시를 고른 뒤 [다음]을 누르세요.",
   2: "② 출연 인원과 방송 길이(분)를 정한 뒤 [다음]을 누르세요.",
-  3: "③ 화자를 눌러 이름·역할·수준·보이스를 정하고 ON AIR를 누르세요.",
+  3: "③ 화자를 눌러 이름·역할·수준·보이스를 정한 뒤 [다음]을 누르세요.",
+  4: "④ 내용을 확인하고 ON AIR를 누르세요. 고칠 곳은 [수정]을 누르면 됩니다.",
 });
+
+// 주제 추천 (1.8): 비슷한 주제로 이미 만든 방송을 ①에서 먼저 보여 준다
+const SUGGEST_HINT = "추천 방송은 저장된 대본과 출연진 그대로 재생됩니다.";
+const SUGGEST_DEBOUNCE_MS = 900;   // 주제를 쓰다 멈추면 미리 조회
+const SUGGEST_WAIT_MS = 8000;      // [다음]에서 결과를 기다리는 최대 시간
+const SUGGEST_CACHE_MAX = 40;
+const SUGGEST_SERVER_VERSION = "1.4.0";
 
 // 방송 길이 기준 (config.length가 오기 전 기본값, 1.7)
 const DEFAULT_LENGTH = Object.freeze({
@@ -88,6 +96,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   adBreaks: "auto",
   reuseEnabled: true,
   reuseThreshold: 0.85,
+  suggestEnabled: true,
+  suggestThreshold: 0.8,
 });
 
 const STORAGE_KEYS = Object.freeze({
@@ -163,6 +173,7 @@ const state = {
   minutes: DEFAULT_LENGTH.defaultMinutes,   // ② 방송 길이(분)
   minutesSaved: false,                      // 사용자가 정한 길이가 있음 (없으면 운영자 기본값을 따름)
   wizard: { step: 1, open: 0 },             // 현재 단계, ③에서 펼친 화자
+  view: "setup",                            // setup(설정 화면) | console(방송 화면)
   connected: false,
   connecting: false,
   entering: false,
@@ -177,7 +188,8 @@ const state = {
   stripEls: [],
   stripFills: [],
   stripLevels: [],
-  library: { loaded: false, loading: false, episodes: [], selectedId: "", stale: false },
+  // 주제 추천: cache(주제 키 → Promise<추천[]>), declined(추천을 마다한 주제 키), shown(지금 보이는 추천)
+  suggest: { cache: new Map(), declined: new Set(), shown: null, waiting: false, loadingId: "", lastId: "", unsupported: false, timer: 0 },
   tts: { initPromise: null, ready: false, failed: false, backend: "", cached: null },
   wake: { enabled: false, sentinel: null, requesting: false },
   autoFollow: true,
@@ -418,6 +430,9 @@ function normalizeSettings(raw) {
   s.reuseEnabled = toBool(raw.reuseEnabled, DEFAULT_SETTINGS.reuseEnabled);
   const rt = toNumber(raw.reuseThreshold, NaN);
   if (Number.isFinite(rt) && rt >= 0 && rt <= 1) s.reuseThreshold = rt;
+  s.suggestEnabled = toBool(raw.suggestEnabled, DEFAULT_SETTINGS.suggestEnabled);
+  const sth = toNumber(raw.suggestThreshold, NaN);
+  if (Number.isFinite(sth) && sth >= 0 && sth <= 1) s.suggestThreshold = sth;
   return s;
 }
 
@@ -461,6 +476,11 @@ function prefillLabel(s) {
   return s.prefillSeconds > 0 ? `${durationLabel(s.prefillSeconds)} 먼저 생성` : "끔";
 }
 
+// 방송 설정 한 줄 요약 ("한국어 · 친근한 대화 · 광고 10분마다") — 방송 설정 상자·④ 확인 공통
+function studioSummaryText(s = state.settings) {
+  return `${langLabel(s.language)} · ${TONE_LABELS[s.tone] || s.tone} · ${adsShortLabel(s)}`;
+}
+
 function renderStudioInfo() {
   if (!dom.studioInfo) return;
   const s = state.settings;
@@ -472,6 +492,7 @@ function renderStudioInfo() {
     ["웹 검색", s.webSearch ? "켬 · 기획 때 자료 조사" : "끔"],
     ["광고", adsLabel(s)],
     ["재사용", s.reuseEnabled ? `켬 · 기준 ${s.reuseThreshold}` : "끔"],
+    ["주제 추천", s.suggestEnabled ? `켬 · 기준 ${s.suggestThreshold}` : "끔"],
   ];
   const frag = document.createDocumentFragment();
   for (const [k, v] of rows) {
@@ -480,7 +501,7 @@ function renderStudioInfo() {
     frag.append(row);
   }
   dom.studioInfo.replaceChildren(frag);
-  if (dom.studioSummary) dom.studioSummary.textContent = `${langLabel(s.language)} · ${TONE_LABELS[s.tone] || s.tone} · ${adsShortLabel(s)}`;
+  if (dom.studioSummary) dom.studioSummary.textContent = studioSummaryText(s);
   dom.studioInfo.title = state.settingsFromSheet
     ? "시트 Settings 탭 값 (운영자 설정)"
     : "기본값 — 접속하면 시트 Settings 값으로 갱신됩니다";
@@ -623,8 +644,9 @@ function refreshStrips() {
     renderStrips(run.program.speakers, run.kind === "replay" ? "voice" : "display", run.program.uid);
   } else if (run || state.starting) {
     renderStrips(userSpeakers(), "display", "user", { planning: true });
-  } else if (state.mode === "replay" && state.program) {
-    renderStrips(state.program.speakers, "voice", state.program.uid);
+  } else if (state.program) {
+    // 방송 화면의 회차를 보여 주는 동안은 그 회차 출연진 (다시 듣기면 보이스만 변경 가능)
+    renderStrips(state.program.speakers, state.mode === "replay" ? "voice" : "display", state.program.uid);
   } else {
     renderStrips(userSpeakers(), "display", "user");
   }
@@ -651,9 +673,9 @@ function onStripChange(e) {
   addLog("info", `${program.speakers[idx].name} 보이스를 ${VOICE_LABELS[target.value]}(으)로 바꿨습니다 (아직 합성하지 않은 줄부터 적용).`);
 }
 
-/* ===== 단계 화면: ① 주제 → ② 인원·길이 → ③ 화자 ===== */
+/* ===== 단계 화면: ① 주제 → ② 인원·길이 → ③ 화자 → ④ 확인 ===== */
 function isBusy() {
-  return !!state.run || state.starting || state.exporting;
+  return !!state.run || state.starting || state.exporting || !!state.suggest.loadingId;
 }
 
 function topicText() {
@@ -686,7 +708,8 @@ function focusStep(step) {
   let target = null;
   if (step === 1) target = IS_MOBILE ? null : dom.inputTopic; // 휴대폰은 키보드가 갑자기 올라오지 않게
   else if (step === 2) target = dom.segSpeakers.querySelector("button.is-active") || dom.segSpeakers.querySelector("button");
-  else target = dom.castList.querySelector(".cast-item.is-open .cast-head") || dom.castList.querySelector(".cast-head");
+  else if (step === 3) target = dom.castList.querySelector(".cast-item.is-open .cast-head") || dom.castList.querySelector(".cast-head");
+  else target = dom.btnOnAir;
   if (!target) return;
   try {
     target.focus();
@@ -694,7 +717,7 @@ function focusStep(step) {
 }
 
 function goStep(n, { focus = true } = {}) {
-  const target = clamp(toInt(n, 1), 1, 3);
+  const target = clamp(toInt(n, 1), 1, 4);
   if (target > 1 && !topicText()) {
     state.wizard.step = 1;
     renderWizard();
@@ -704,7 +727,7 @@ function goStep(n, { focus = true } = {}) {
     }
     return false;
   }
-  if (target === 3) {
+  if (target >= 3) {
     const m = readMinutes();
     if (!m.ok) {
       state.wizard.step = 2;
@@ -718,7 +741,8 @@ function goStep(n, { focus = true } = {}) {
       }
       return false;
     }
-    renderCastList();
+    if (target === 3) renderCastList();
+    else renderReview();
   }
   state.wizard.step = target;
   renderWizard();
@@ -803,6 +827,53 @@ function setMinutesInput(value) {
   dom.inputMinutes.min = String(state.lengthCfg.minMinutes);
   dom.inputMinutes.value = String(value);
   renderLengthPreview();
+}
+
+/* ===== ④ 확인: 고른 내용을 한 번 짚어 본다 ===== */
+function reviewRow(label, step, ...content) {
+  const row = el("div", "review-row");
+  const dd = el("dd");
+  dd.append(...content);
+  if (step) {
+    const edit = el("button", "review-edit", "수정");
+    edit.type = "button";
+    edit.dataset.step = String(step);
+    edit.setAttribute("aria-label", `${label} 수정`);
+    dd.append(edit);
+  }
+  row.append(el("dt", "", label), dd);
+  return row;
+}
+
+function renderReview() {
+  if (!dom.reviewList) return;
+  const frag = document.createDocumentFragment();
+  frag.append(reviewRow("주제", 1, el("span", "review-value", topicText())));
+
+  const m = readMinutes();
+  const count = state.cast.count;
+  if (m.ok) {
+    const { breaks, turns } = lengthPlan(m.value);
+    frag.append(reviewRow("인원·길이", 2,
+      el("span", "review-value", `${count}명 · 약 ${m.value}분`),
+      el("span", "review-sub", `대화 약 ${turns}턴 · ${breaks > 0 ? `광고 ${breaks}회` : "광고 없음"}`)));
+  } else {
+    frag.append(reviewRow("인원·길이", 2, el("span", "review-value", `${count}명`), el("span", "review-sub is-warn", m.message)));
+  }
+
+  const ul = el("ul", "review-cast");
+  userSpeakers().forEach((sp, i) => {
+    const li = el("li");
+    li.style.setProperty("--ch-color", `var(--ch-${i})`);
+    const raw = String(sp.name || "").trim();
+    const name = el("span", "review-name", raw || "자동 작명");
+    if (!raw) name.classList.add("is-auto");
+    li.append(el("span", "review-ch", `CH ${i + 1}`), name, el("span", "review-sum", castSummary(sp)));
+    ul.append(li);
+  });
+  frag.append(reviewRow("출연진", 3, ul));
+  frag.append(reviewRow("방송 설정", 0, el("span", "review-value", studioSummaryText())));
+  dom.reviewList.replaceChildren(frag);
 }
 
 /* ===== ③ 화자 목록 (아코디언: 한 번에 하나만 펼침) ===== */
@@ -1079,6 +1150,7 @@ function updateAll() {
   renderLamps();
   updateTransport();
   applyInputLocks();
+  renderBackButton();
   renderStatus();
   updateMediaSession();
   syncWakeLock();
@@ -1906,7 +1978,10 @@ function endRun(run) {
   syncPlayingIndicators();
   updateAll();
   if (!state.run && !state.starting) setHint(STEP_HINTS[state.wizard.step]);
-  if (state.library.stale && !dom.paneLibrary.hidden) loadLibrary();
+  // 회차 없이 끝남(시작 실패·기획 중 정지) → 설정 화면으로 (단계는 그대로)
+  if (!run.program && state.view === "console") {
+    setView("setup", { focus: !(dom.connectDialog && dom.connectDialog.open) });
+  }
 }
 
 function stopRun() {
@@ -1929,7 +2004,6 @@ function stopRun() {
   if (run.kind === "live" && run.episodeId) {
     // 생성이 끝난 뒤의 정지는 회차를 '완료'로 유지
     finishEpisode(run, run.generationDone ? "complete" : "stopped");
-    state.library.stale = true;
   }
   state.idleStatus = run.kind === "replay" ? "다시 듣기 정지됨" : "방송 정지됨";
   addLog("info", run.kind === "replay" ? "다시 듣기를 정지했습니다." : "방송을 정지했습니다.");
@@ -2061,7 +2135,7 @@ function collectBriefSpeakers() {
 }
 
 async function startProduction() {
-  if (state.run || state.starting || state.exporting) return;
+  if (isBusy()) return;
   const topic = topicText();
   if (!topic) {
     goStep(1);
@@ -2108,6 +2182,7 @@ async function startProduction() {
   state.starting = false;
   state.mode = "live";
   state.program = null;
+  setView("console");
 
   try {
     audio.reset();
@@ -2128,10 +2203,16 @@ async function startProduction() {
   updateAll();
   addLog("info", `ON AIR 요청 — 주제: ${topic.slice(0, 60)}${topic.length > 60 ? "…" : ""} · 약 ${minutes}분`);
   run.briefSpeakers = speakers;
+  const brief = { topic, speakers, minutes };
+  // 추천을 보고 [새로 만들기]를 고른 주제는 서버 재사용도 하지 않는다 (1.8)
+  if (state.suggest.declined.has(topicKey(topic))) {
+    brief.reuse = false;
+    addLog("info", "추천 대신 새로 만들기를 고른 주제라 기존 대본을 재사용하지 않습니다.");
+  }
 
   let data;
   try {
-    data = await gas.start({ topic, speakers, minutes });
+    data = await gas.start(brief);
   } catch (err) {
     clearStripThinking();
     if (state.run === run) {
@@ -2198,7 +2279,6 @@ async function runLive(run, data) {
   logAutoNames(run.briefSpeakers, program.speakers);
   setTurnCounter(0, program.plannedLines);
   run.statusText = "방송 중";
-  state.library.stale = true;
   updateAll();
   const ep = program.episode;
   const cfg = state.lengthCfg;
@@ -2550,8 +2630,8 @@ async function runReuse(run, data) {
   if (!isRunActive(run)) return;
   state.idleStatus = "재사용 대본 재생 완료 · WAV 내보내기 가능";
   showToast("재사용 대본 재생이 끝났습니다.");
-  addLog("info", "재사용 대본 재생 완료 — 출연진 설정을 복원했습니다.");
-  endRun(run); // 스트립은 사용자 출연진으로 복원됨
+  addLog("info", "재사용 대본 재생 완료");
+  endRun(run);
 }
 
 /* ===== 다시 듣기 ===== */
@@ -2566,6 +2646,7 @@ function enterReplay(episodeRaw, rawLines) {
 
   state.program = program;
   state.mode = "replay";
+  setView("console");
   clearProgramView();
   setProgramHeader(program.episode.title, program.episode.topic);
   setProgramCover(program);
@@ -2640,172 +2721,275 @@ async function startReplayPlayback() {
   }
 }
 
-/* ===== 라이브러리 ===== */
-function formatDate(value) {
-  if (!value) return "";
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return "";
-  return `${d.getFullYear()}.${pad2(d.getMonth() + 1)}.${pad2(d.getDate())}`;
-}
-
-// 다시 듣기 목록 썸네일: 화면에 보일 때 그린다 (같은 회차·크기는 캐시)
-const thumbInfo = new WeakMap();
-let thumbObserver = null;
-
-function paintThumb(img) {
-  const info = thumbInfo.get(img);
-  if (!info) return;
-  thumbInfo.delete(img);
+/* ===== 주제 추천 (1.8): 비슷한 주제로 이미 만든 방송을 먼저 ===== */
+// 서버 normalizeTopic_와 같은 정규화 (캐시·거절 목록의 키)
+function topicKey(text) {
+  let t = String(text || "");
   try {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const url = coverDataUrl(info, Math.round(56 * dpr));
-    if (url) img.src = url;
-  } catch { /* 그리기 실패 → 빈 칸 */ }
+    t = t.normalize("NFKC");
+  } catch { /* noop */ }
+  return t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-function observeThumb(img, info) {
-  thumbInfo.set(img, info);
-  if (typeof IntersectionObserver !== "function") {
-    paintThumb(img);
-    return;
-  }
-  if (!thumbObserver) {
-    thumbObserver = new IntersectionObserver((entries) => {
-      for (const en of entries) {
-        if (!en.isIntersecting) continue;
-        thumbObserver.unobserve(en.target);
-        paintThumb(en.target);
+function suggestAvailable() {
+  return !!gas && gas.isConfigured && state.settings.suggestEnabled !== false && !state.suggest.unsupported;
+}
+
+function resetSuggestions() {
+  clearTimeout(state.suggest.timer);
+  state.suggest.cache.clear();
+  state.suggest.shown = null;
+  state.suggest.unsupported = false;
+  renderTopicMatches();
+}
+
+function normalizeMatches(data) {
+  const list = data && Array.isArray(data.matches) ? data.matches : [];
+  return list
+    .filter((m) => m && typeof m === "object" && typeof m.episodeId === "string" && m.episodeId)
+    .slice(0, 3)
+    .map((m) => ({
+      episodeId: m.episodeId,
+      title: String(m.title || "").trim() || "제목 없음",
+      topic: String(m.topic || "").trim(),
+      minutes: Math.max(0, toInt(m.minutes, 0)),
+      score: toNumber(m.score, 0),
+    }));
+}
+
+// 주제별 추천 결과 Promise<추천[]> (같은 주제는 한 번만 조회, 실패는 캐시하지 않음)
+function fetchSuggestions(topic) {
+  const key = topicKey(topic);
+  if (!key || !suggestAvailable()) return Promise.resolve([]);
+  const cache = state.suggest.cache;
+  if (cache.has(key)) return cache.get(key);
+  const p = gas.suggest(String(topic).slice(0, TOPIC_MAX), 3).then(
+    (data) => normalizeMatches(data),
+    (err) => {
+      cache.delete(key);
+      if (err instanceof GasError && err.code === "BAD_REQUEST" && /action/i.test(err.message || "")) {
+        state.suggest.unsupported = true; // 이전 버전 서버
+        addLog("info", `주제 추천은 서버 v${SUGGEST_SERVER_VERSION}부터 됩니다. 추천 없이 진행합니다.`);
+      } else {
+        addLog("warn", `비슷한 방송 확인 실패: ${describeError(err)}`);
       }
-    }, { rootMargin: "160px 0px" });
-  }
-  thumbObserver.observe(img);
+      return [];
+    },
+  );
+  cache.set(key, p);
+  if (cache.size > SUGGEST_CACHE_MAX) cache.delete(cache.keys().next().value);
+  return p;
 }
 
-function renderLibrary() {
-  if (thumbObserver) thumbObserver.disconnect(); // 지난 목록의 썸네일 관찰 해제
-  const q = String(dom.librarySearch.value || "").trim().toLowerCase();
-  const all = state.library.episodes;
-  const filtered = !q
-    ? all
-    : all.filter((ep) => {
-        const hay = [ep.title, ep.topic, ...(Array.isArray(ep.speakers) ? ep.speakers.map((s) => s && s.name) : [])]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-        return hay.includes(q);
-      });
-
-  const frag = document.createDocumentFragment();
-  for (const ep of filtered) {
-    const id = typeof ep.id === "string" ? ep.id : String(ep.id ?? "");
-    if (!id) continue;
-    const li = el("li", "episode-item");
-    li.dataset.id = id;
-    if (id === state.library.selectedId) li.classList.add("is-selected");
-    const btn = el("button", "episode-open");
-    btn.type = "button";
-    const metaParts = [
-      formatDate(ep.createdAt),
-      langLabel(ep.language),
-      `${toInt(ep.lineCount, 0)}줄`,
-      STATUS_LABELS[ep.status] || String(ep.status || ""),
-    ].filter(Boolean);
-    const cast = Array.isArray(ep.speakers) ? ep.speakers.map((s) => (s && s.name ? String(s.name) : "")).filter(Boolean) : [];
-    const thumb = el("img", "episode-thumb");
-    thumb.alt = "";
-    thumb.width = 56;
-    thumb.height = 56;
-    thumb.decoding = "async";
-    observeThumb(thumb, {
-      id,
-      title: ep.title ? String(ep.title) : "",
-      topic: ep.topic ? String(ep.topic) : "",
-      speakers: Array.isArray(ep.speakers) ? ep.speakers : [],
-      hostIndex: toInt(ep.hostIndex, 0),
-    });
-    const text = el("span", "episode-text");
-    text.append(
-      el("span", "episode-title", ep.title ? String(ep.title) : "제목 없음"),
-      el("span", "episode-meta", metaParts.join(" · ")),
-      el("span", "episode-cast", cast.join(" · ")),
-    );
-    btn.append(thumb, text);
-    li.append(btn);
-    frag.append(li);
-  }
-  dom.episodeList.replaceChildren(frag);
-  const empty = filtered.length === 0;
-  dom.libraryEmpty.hidden = !empty;
-  if (empty) {
-    dom.libraryEmpty.textContent = state.library.loading
-      ? "불러오는 중…"
-      : all.length && q
-        ? "검색 결과가 없습니다."
-        : state.library.loaded
-          ? "저장된 에피소드가 없습니다."
-          : "에피소드 목록을 불러오지 못했습니다.";
-  }
-}
-
-async function loadLibrary() {
-  if (state.library.loading) return;
-  if (!gas.isConfigured) {
-    state.library.episodes = [];
-    dom.episodeList.replaceChildren();
-    dom.libraryEmpty.hidden = false;
-    dom.libraryEmpty.textContent = "접속 정보를 먼저 설정하세요.";
+// 주제를 쓰다 멈추면 미리 조회해 둔다 ([다음]에서 기다리지 않게)
+function scheduleSuggestPrefetch({ now = false } = {}) {
+  clearTimeout(state.suggest.timer);
+  const topic = topicText();
+  if (Array.from(topic).length < 2 || !suggestAvailable()) return;
+  if (state.suggest.declined.has(topicKey(topic))) return;
+  if (now) {
+    fetchSuggestions(topic);
     return;
   }
-  state.library.loading = true;
-  dom.btnRefreshLibrary.disabled = true;
-  if (!state.library.episodes.length) {
-    dom.libraryEmpty.hidden = false;
-    dom.libraryEmpty.textContent = "불러오는 중…";
-  }
-  try {
-    const data = await gas.list(500);
-    state.library.episodes = data && Array.isArray(data.episodes) ? data.episodes.filter((e) => e && typeof e === "object") : [];
-    state.library.loaded = true;
-    state.library.stale = false;
-  } catch (err) {
-    reportError(err, "에피소드 목록을 불러오지 못했습니다");
-  } finally {
-    state.library.loading = false;
-    dom.btnRefreshLibrary.disabled = false;
-    renderLibrary();
-  }
+  state.suggest.timer = setTimeout(() => {
+    if (topicText() === topic) fetchSuggestions(topic);
+  }, SUGGEST_DEBOUNCE_MS);
 }
 
-async function openEpisode(id) {
-  if (!id) return;
-  if (state.exporting || state.starting) {
-    showToast("작업이 끝난 뒤 다시 시도하세요.", "warn");
-    return;
+// 주제가 바뀌면 보이던 추천은 숨기고(다른 주제의 추천이므로) 새로 미리 조회
+function onTopicEdited({ prefetchNow = false } = {}) {
+  const shown = state.suggest.shown;
+  if (shown && shown.key !== topicKey(topicText())) {
+    state.suggest.shown = null;
+    renderTopicMatches();
   }
-  if (state.run) {
-    if (state.run.kind === "replay") stopRun();
-    else {
-      showToast("방송 중에는 저장된 에피소드를 불러올 수 없습니다.", "warn");
-      return;
+  scheduleSuggestPrefetch({ now: prefetchNow });
+}
+
+function matchesVisible() {
+  const shown = state.suggest.shown;
+  return !!shown && shown.matches.length > 0 && shown.key === topicKey(topicText());
+}
+
+function renderTopicMatches() {
+  if (!dom.topicMatches || !dom.topicMatchList) return;
+  const visible = matchesVisible();
+  dom.topicMatches.hidden = !visible;
+  if (visible) {
+    const frag = document.createDocumentFragment();
+    for (const m of state.suggest.shown.matches) {
+      const loading = state.suggest.loadingId === m.episodeId;
+      const li = el("li", "topic-match");
+      li.classList.toggle("is-loading", loading);
+      const btn = el("button", "topic-match-play btn-plain");
+      btn.type = "button";
+      btn.dataset.id = m.episodeId;
+      const length = m.minutes > 0 ? `약 ${m.minutes}분` : "";
+      btn.append(
+        el("span", "topic-match-title", m.title),
+        el("span", "topic-match-topic", m.topic),
+        el("span", "topic-match-meta", loading ? "불러오는 중…" : [length, "바로 듣기"].filter(Boolean).join(" · ")),
+      );
+      btn.setAttribute("aria-label", `${m.title} — ${m.topic}${length ? `, ${length}` : ""}. 바로 듣기`);
+      li.append(btn);
+      frag.append(li);
     }
+    dom.topicMatchList.replaceChildren(frag);
+  } else {
+    dom.topicMatchList.replaceChildren();
   }
-  if (!gas.isConfigured) {
-    openConnectDialog();
+  dom.topicMatchList.setAttribute("aria-busy", String(!!state.suggest.loadingId));
+  dom.btnTopicNext.textContent = state.suggest.waiting ? "확인 중…" : visible ? "새로 만들기" : "다음";
+  dom.btnTopicNext.disabled = state.suggest.waiting;
+}
+
+function focusMatch(id = "") {
+  const list = dom.topicMatchList;
+  if (!list) return;
+  const target = (id && list.querySelector(`.topic-match-play[data-id="${CSS.escape(id)}"]`)) || list.querySelector(".topic-match-play");
+  if (!target) return;
+  try {
+    target.focus();
+  } catch { /* noop */ }
+}
+
+// ① [다음]: 비슷한 방송이 있으면 먼저 보여 주고, 없으면 ②로. 추천이 보이는 동안은 [새로 만들기]
+async function onTopicNext() {
+  if (isBusy() || state.suggest.waiting) return;
+  const topic = topicText();
+  if (!topic) {
+    goStep(2); // 주제 없음 경고·포커스
     return;
   }
-  state.library.selectedId = id;
-  renderLibrary();
-  dom.episodeList.setAttribute("aria-busy", "true");
-  try {
-    const data = await gas.load(id);
-    if (state.run || state.starting) return; // 그 사이 다른 작업이 시작됨
-    if (!data || !data.episode) throw new GasError("BAD_RESPONSE", "load 응답에 회차 정보가 없습니다.");
-    enterReplay(data.episode, data.lines);
-  } catch (err) {
-    reportError(err, "에피소드를 불러오지 못했습니다");
-  } finally {
-    dom.episodeList.removeAttribute("aria-busy");
+  const key = topicKey(topic);
+  if (matchesVisible()) {
+    state.suggest.declined.add(key);
+    state.suggest.shown = null;
+    renderTopicMatches();
+    addLog("info", "추천 대신 새 방송을 만듭니다.");
+    goStep(2);
+    return;
   }
+  if (!key || state.suggest.declined.has(key) || !suggestAvailable()) {
+    goStep(2);
+    return;
+  }
+  clearTimeout(state.suggest.timer);
+  state.suggest.waiting = true;
+  renderTopicMatches();
+  setHint("비슷한 주제로 만든 방송이 있는지 확인하고 있어요…");
+  let matches;
+  try {
+    matches = await Promise.race([fetchSuggestions(topic), sleep(SUGGEST_WAIT_MS).then(() => null)]);
+  } finally {
+    state.suggest.waiting = false;
+  }
+  // 기다리는 사이 주제가 바뀌었거나 다른 작업이 시작됨
+  if (topicKey(topicText()) !== key || isBusy() || state.wizard.step !== 1 || state.view !== "setup") {
+    renderTopicMatches();
+    if (!isBusy() && state.wizard.step === 1) setHint(STEP_HINTS[1]);
+    return;
+  }
+  if (matches === null) {
+    addLog("warn", "비슷한 방송 확인이 늦어져 건너뜁니다.");
+    matches = [];
+  }
+  if (matches.length) {
+    state.suggest.shown = { key, matches };
+    renderTopicMatches();
+    setHint(SUGGEST_HINT);
+    addLog("info", `비슷한 주제로 만든 방송 ${matches.length}편을 찾았습니다.`);
+    focusMatch();
+  } else {
+    renderTopicMatches();
+    goStep(2);
+  }
+}
+
+// 추천 항목 → 그 회차를 바로 재생 (방송 화면, REPLAY)
+async function playSuggestion(id) {
+  if (!id || isBusy()) return;
+  const shown = state.suggest.shown;
+  const match = shown ? shown.matches.find((m) => m.episodeId === id) : null;
+  if (!match) return;
+  if (!gas.isConfigured) {
+    openConnectDialog("먼저 PIN을 입력하고 입장하세요.");
+    return;
+  }
+  // 클릭(사용자 제스처) 안에서 오디오를 깨워 둔다 — 모바일 자동 재생 제한
+  const unlocking = audio.unlock().then(() => null, (err) => err);
+  startPreload();
+  state.suggest.loadingId = id;
+  state.suggest.lastId = id;
+  renderTopicMatches();
+  updateAll();
+  setHint(`「${match.title}」 불러오는 중…`);
+  let data = null;
+  try {
+    data = await gas.load(id);
+    if (!data || !data.episode) throw new GasError("BAD_RESPONSE", "load 응답에 회차 정보가 없습니다.");
+  } catch (err) {
+    reportError(err, "방송을 불러오지 못했습니다");
+    data = null;
+  } finally {
+    state.suggest.loadingId = "";
+    renderTopicMatches();
+    updateAll();
+  }
+  if (!data) {
+    setHint(SUGGEST_HINT);
+    focusMatch(id);
+    return;
+  }
+  if (isBusy()) return;
+  enterReplay(data.episode, data.lines);
+  const unlockErr = await unlocking;
+  if (unlockErr) {
+    reportError(unlockErr, "오디오를 시작할 수 없습니다 — 재생 버튼을 눌러 주세요");
+    return;
+  }
+  startReplayPlayback();
+}
+
+/* ===== 화면 전환: 설정 화면(setup) ↔ 방송 화면(console) ===== */
+function setView(view, { focus = true } = {}) {
+  const v = view === "console" ? "console" : "setup";
+  const changed = state.view !== v;
+  state.view = v;
+  if (dom.desk) dom.desk.dataset.view = v;
+  renderBackButton();
+  if (changed) {
+    try {
+      window.scrollTo(0, 0);
+    } catch { /* noop */ }
+  }
+  if (!focus) return;
+  requestAnimationFrame(() => {
+    try {
+      if (v === "console") dom.programTitle.focus({ preventScroll: true });
+      else if (state.wizard.step === 1 && matchesVisible()) focusMatch(state.suggest.lastId);
+      else focusStep(state.wizard.step);
+    } catch { /* noop */ }
+  });
+}
+
+// 방송 화면의 [새 방송]/[돌아가기]: 방송·재생·내보내기가 끝난 대기 상태에서만
+function renderBackButton() {
+  const b = dom.btnBackSetup;
+  if (!b) return;
+  b.hidden = state.view !== "console" || isBusy();
+  b.textContent = state.mode === "replay" ? "돌아가기" : "새 방송";
+}
+
+function backToSetup() {
+  if (isBusy()) return;
+  const wasReplay = state.mode === "replay";
+  if (wasReplay) exitReplay();
+  else state.suggest.shown = null; // 새 방송: 추천 목록 없이 ①부터
+  goStep(1, { focus: false });
+  renderTopicMatches();
+  setHint(wasReplay && matchesVisible() ? SUGGEST_HINT : STEP_HINTS[1]);
+  setView("setup");
 }
 
 /* ===== WAV 내보내기 ===== */
@@ -2908,6 +3092,9 @@ function checkServer(ping) {
     addLog("warn", msg);
     showToast(msg, "warn");
   }
+  // 주제 추천(suggest)은 v1.4.0부터 — 이전 서버면 추천 없이 진행
+  state.suggest.unsupported = !!ping.version && compareVersion(ping.version, SUGGEST_SERVER_VERSION) < 0;
+  if (state.suggest.unsupported) addLog("info", `주제 추천은 서버 v${SUGGEST_SERVER_VERSION}부터 됩니다. 추천 없이 진행합니다.`);
 }
 
 function enterErrorMessage(err) {
@@ -2931,7 +3118,7 @@ async function connect() {
     setConnected(true);
     addLog("info", `스튜디오 연결됨${ping && ping.version ? ` (v${ping.version})` : ""}`);
     if (!isBusy()) setHint(STEP_HINTS[state.wizard.step]);
-    if ((state.library.stale || !state.library.loaded) && !dom.paneLibrary.hidden) loadLibrary();
+    scheduleSuggestPrefetch();
     return true;
   } catch (err) {
     setConnected(false);
@@ -3052,13 +3239,15 @@ async function enterStudio() {
     gas.configure({ url: effectiveUrl(), pin });
     applyConfig(cfg);
     setConnected(true);
-    state.library.loaded = false;
+    resetSuggestions();
     closeConnectDialog();
     showToast("입장했습니다");
     addLog("info", "스튜디오에 입장했습니다.");
     if (!isBusy()) setHint(STEP_HINTS[state.wizard.step]);
-    if (!dom.paneLibrary.hidden) loadLibrary();
-    client.ping().then(checkServer, () => {});
+    client.ping().then((ping) => {
+      checkServer(ping);
+      scheduleSuggestPrefetch();
+    }, () => {});
   } catch (err) {
     dom.connectionResult.textContent = enterErrorMessage(err);
     setTimeout(() => {
@@ -3073,42 +3262,14 @@ async function enterStudio() {
   }
 }
 
-/* ===== 탭 ===== */
-function selectTab(name, { focus = false } = {}) {
-  const produce = name === "produce";
-  dom.tabProduce.setAttribute("aria-selected", String(produce));
-  dom.tabLibrary.setAttribute("aria-selected", String(!produce));
-  dom.tabProduce.tabIndex = produce ? 0 : -1;
-  dom.tabLibrary.tabIndex = produce ? -1 : 0;
-  dom.paneProduce.hidden = !produce;
-  dom.paneLibrary.hidden = produce;
-  if (focus) (produce ? dom.tabProduce : dom.tabLibrary).focus();
-  if (!produce) {
-    if (!state.library.loaded || state.library.stale) loadLibrary();
-    else renderLibrary();
-  } else if (state.mode === "replay" && !state.run) {
-    exitReplay();
-  }
-}
-
-function onTabKeydown(e) {
-  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
-  e.preventDefault();
-  const libraryNow = dom.tabLibrary.getAttribute("aria-selected") === "true";
-  let next;
-  if (e.key === "Home") next = "produce";
-  else if (e.key === "End") next = "library";
-  else next = libraryNow ? "produce" : "library";
-  selectTab(next, { focus: true });
-}
-
 /* ===== 이벤트 연결 ===== */
 function wireEvents() {
   dom.briefForm.addEventListener("submit", (e) => {
     e.preventDefault();
     if (isBusy()) return;
-    // 길이 칸 등에서 Enter로 제출되면 다음 단계로, ③에서는 방송 시작
-    if (state.wizard.step < 3) goStep(state.wizard.step + 1);
+    // 길이 칸 등에서 Enter로 제출되면 다음 단계로(①은 주제 추천 확인), ④에서만 방송 시작
+    if (state.wizard.step === 1) onTopicNext();
+    else if (state.wizard.step < 4) goStep(state.wizard.step + 1);
     else startProduction();
   });
 
@@ -3116,12 +3277,13 @@ function wireEvents() {
   dom.inputTopic.addEventListener("input", () => {
     saveTopic();
     renderWizard();
+    onTopicEdited();
     if (state.wizard.step === 1 && topicText() && dom.briefHint.classList.contains("is-warn")) setHint(STEP_HINTS[1]);
   });
   dom.inputTopic.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
       e.preventDefault();
-      goStep(2);
+      onTopicNext();
     }
   });
   dom.topicExamples.addEventListener("click", (e) => {
@@ -3130,9 +3292,14 @@ function wireEvents() {
     dom.inputTopic.value = chip.dataset.topic;
     saveTopic();
     renderWizard();
+    onTopicEdited({ prefetchNow: true });
     setHint(STEP_HINTS[1]);
   });
-  dom.btnTopicNext.addEventListener("click", () => goStep(2));
+  dom.btnTopicNext.addEventListener("click", () => onTopicNext());
+  dom.topicMatchList.addEventListener("click", (e) => {
+    const btn = e.target.closest(".topic-match-play[data-id]");
+    if (btn && !btn.disabled) playSuggestion(btn.dataset.id);
+  });
 
   // ② 인원·길이
   dom.segSpeakers.addEventListener("click", (e) => {
@@ -3157,6 +3324,17 @@ function wireEvents() {
   dom.castList.addEventListener("click", onCastClick);
   dom.castList.addEventListener("keydown", onCastKeydown);
   dom.btnCastPrev.addEventListener("click", () => goStep(2));
+  dom.btnCastNext.addEventListener("click", () => goStep(4));
+
+  // ④ 확인
+  dom.btnReviewPrev.addEventListener("click", () => goStep(3));
+  dom.reviewList.addEventListener("click", (e) => {
+    const btn = e.target.closest(".review-edit[data-step]");
+    if (btn && !isBusy()) goStep(toInt(btn.dataset.step, 1));
+  });
+
+  // 방송 화면 → 설정 화면
+  dom.btnBackSetup.addEventListener("click", () => backToSetup());
 
   // 단계 표시: 지난 단계로 돌아가거나, 주제가 있으면 앞 단계로 바로 이동
   dom.wizardSteps.addEventListener("click", (e) => {
@@ -3167,20 +3345,6 @@ function wireEvents() {
 
   // 다시 듣기: 스트립에서 보이스만 변경
   dom.channelStrips.addEventListener("change", onStripChange);
-
-  dom.tabProduce.addEventListener("click", () => selectTab("produce"));
-  dom.tabLibrary.addEventListener("click", () => selectTab("library"));
-  dom.tabProduce.addEventListener("keydown", onTabKeydown);
-  dom.tabLibrary.addEventListener("keydown", onTabKeydown);
-
-  dom.btnRefreshLibrary.addEventListener("click", () => loadLibrary());
-  dom.librarySearch.addEventListener("input", () => renderLibrary());
-  dom.episodeList.addEventListener("click", (e) => {
-    const btn = e.target.closest(".episode-open");
-    if (!btn) return;
-    const li = btn.closest(".episode-item");
-    if (li && li.dataset.id) openEpisode(li.dataset.id);
-  });
 
   dom.btnPlay.addEventListener("click", () => resumeOrPlay());
   dom.btnPause.addEventListener("click", () => pausePlayback());
@@ -3257,13 +3421,12 @@ function cacheDom() {
   const ids = [
     "onairLamp", "clock", "engineBadge", "engineStatus", "engineProgress", "engineProgressFill",
     "tokenIn", "tokenOut", "tokenCache", "btnConnect",
-    "tabProduce", "tabLibrary", "paneProduce", "paneLibrary", "briefForm",
-    "wizardSteps", "wizard", "inputTopic", "topicExamples", "btnTopicNext",
+    "briefForm",
+    "wizardSteps", "wizard", "inputTopic", "topicExamples", "topicMatches", "topicMatchList", "btnTopicNext",
     "segSpeakers", "castPreview", "inputMinutes", "lengthPreview", "btnCountPrev", "btnCountNext",
-    "castList", "btnCastPrev", "btnOnAir",
+    "castList", "btnCastPrev", "btnCastNext", "reviewList", "btnReviewPrev", "btnOnAir",
     "studioInfo", "studioSummary", "briefHint",
-    "btnRefreshLibrary", "librarySearch", "episodeList", "libraryEmpty",
-    "programMode", "adLamp", "programTitle", "programTopic", "outlineList", "channelStrips",
+    "btnBackSetup", "programMode", "adLamp", "programTitle", "programTopic", "outlineList", "channelStrips",
     "btnPlay", "btnPause", "btnStop", "btnExport", "transportStatus", "turnCounter", "bufferMeter", "bufferMeterFill",
     "transcript", "logPanel",
     "connectDialog", "connectForm", "connUrlField", "connGasUrl", "connPin", "btnEnter", "connectionResult", "toast",
@@ -3273,6 +3436,8 @@ function cacheDom() {
     dom[id] = document.getElementById(id);
     if (!dom[id]) missing.push(id);
   }
+  dom.desk = document.querySelector(".desk[data-view]");
+  if (!dom.desk) missing.push(".desk[data-view]");
   // 없어도 동작하는 요소 (모바일 모델 버튼, 화면 켜둠, 회차 표지)
   for (const id of ["btnLoadModel", "btnWakeLock", "programCover"]) dom[id] = document.getElementById(id);
   return missing;
@@ -3321,7 +3486,8 @@ function boot() {
   setupMediaSession();
   setTurnCounter(0, 0);
   setAdLamp(false);
-  selectTab("produce");
+  setView("setup", { focus: false });
+  renderTopicMatches();
   updateAll();
   setHint(STEP_HINTS[1]);
 
