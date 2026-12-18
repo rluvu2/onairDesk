@@ -126,6 +126,9 @@ const MAX_UNPLAYED_LINES = 8;
 const HIDDEN_BUFFER_LIMIT_SEC = 180;
 const HIDDEN_MAX_UNPLAYED_LINES = 16;
 const BACKPRESSURE_POLL_MS = 300;
+// 긴 회차(예상 길이가 이 분을 넘으면): 재생이 끝난 줄의 음성을 메모리에서 비운다 — WAV 내보내기 때 다시 합성
+const LONG_SHOW_MINUTES_DESKTOP = 40;
+const LONG_SHOW_MINUTES_MOBILE = 12;
 // 첫 구간 일괄 생성(prefill) 요청이 일시 오류로 실패했을 때 다시 시도하는 횟수
 const PREFILL_RETRIES = 1;
 const TURN_RETRIES = 2;
@@ -1984,6 +1987,28 @@ function onLineEnd(ev) {
   if (!entry) return;
   if (entry.status === "playing" || entry.status === "ready") setEntryStatus(entry, "done");
   syncPlayingIndicators();
+  const program = state.program;
+  if (program && isLongShow(program)) {
+    releaseEntryAudio(entry);
+    const id = ev && ev.detail && ev.detail.id;
+    if (id) audio.releaseClip(id);
+    if (!program.longNoted) {
+      program.longNoted = true;
+      addLog("info", "긴 회차라 재생이 끝난 줄의 음성은 메모리에서 비웁니다 (WAV 내보내기 때 다시 합성합니다).");
+    }
+  }
+}
+
+// 예상 길이(계획 줄 수 × 대화 한 턴 길이)가 데스크톱 40분·모바일 12분을 넘는 회차
+function isLongShow(program) {
+  const lines = toInt(program.plannedLines, 0) || program.entries.length;
+  const limitMin = IS_MOBILE ? LONG_SHOW_MINUTES_MOBILE : LONG_SHOW_MINUTES_DESKTOP;
+  return lines * state.lengthCfg.secPerTurn > limitMin * 60;
+}
+
+function releaseEntryAudio(entry) {
+  entry.audio = null;
+  entry.voiceUsed = "";
 }
 
 function onDrain() {
@@ -2817,40 +2842,39 @@ async function exportProgram() {
   updateAll();
   try {
     startPreload();
-    const missing = program.entries.filter((e) => hasSpeakableText(e) && !hasFreshAudio(program, e));
-    let n = 0;
-    for (const entry of missing) {
-      n += 1;
-      state.exportStatus = `내보내기용 합성 ${n} / ${missing.length}`;
-      renderStatus();
-      try {
-        await ensureAudio(program, entry);
-        if (entry.status === "error" || entry.status === "idle") setEntryStatus(entry, "idle");
-      } catch (err) {
-        if (isCancelled(err)) throw err;
-        addLog("warn", `#${pad2(entry.seq + 1)} 합성 실패로 내보내기에서 제외: ${describeError(err)}`);
-      }
-    }
-    const clips = program.entries
-      .filter((e) => hasFreshAudio(program, e))
-      .map((e) => ({
-        id: `${program.uid}-${e.seq}-export`,
-        speakerIndex: channelFor(program, e.line),
-        audio: e.audio,
-        sampleRate: e.sampleRate,
-        meta: { programUid: program.uid, seq: e.seq, kind: e.line.kind },
-      }));
-    if (!clips.length) throw new Error("내보낼 음성이 없습니다.");
-    state.exportStatus = "WAV 렌더링 중…";
-    renderStatus();
+    const list = program.entries.filter((e) => hasSpeakableText(e));
+    if (!list.length) throw new Error("내보낼 음성이 없습니다.");
+    const long = isLongShow(program);
     audio.setupChannels(program.speakers.length);
     audio.setOverlap(state.settings.overlapMs);
-    const blob = await audio.exportWav({ clips });
+    let exported = 0;
+    // 줄을 차례로 넘긴다: 음성이 없으면 그때 합성, 긴 회차면 넘긴 뒤 다시 비운다 (엔진은 약 1분 블록씩 렌더)
+    const blob = await audio.exportWav({
+      clipCount: list.length,
+      getClip: async (i) => {
+        const entry = list[i];
+        state.exportStatus = `WAV 만드는 중 ${i + 1} / ${list.length}`;
+        renderStatus();
+        let res;
+        try {
+          res = await ensureAudio(program, entry);
+        } catch (err) {
+          if (isCancelled(err)) throw err;
+          addLog("warn", `#${pad2(entry.seq + 1)} 합성 실패로 내보내기에서 제외: ${describeError(err)}`);
+          return null;
+        }
+        if (entry.status === "error") setEntryStatus(entry, "idle");
+        exported += 1;
+        const clip = { speakerIndex: channelFor(program, entry.line), audio: res.audio, sampleRate: res.sampleRate };
+        if (long) releaseEntryAudio(entry);
+        return clip;
+      },
+    });
     if (!(blob instanceof Blob)) throw new Error("WAV 생성 결과가 올바르지 않습니다.");
     const name = exportFileName(program);
     downloadBlob(blob, name);
     showToast(`WAV 파일을 저장했습니다: ${name}`);
-    addLog("info", `WAV 내보내기 완료 (${clips.length}줄, ${(blob.size / 1048576).toFixed(1)}MB)`);
+    addLog("info", `WAV 내보내기 완료 (${exported}줄, ${(blob.size / 1048576).toFixed(1)}MB)`);
   } catch (err) {
     reportError(err, "WAV 내보내기 실패");
   } finally {

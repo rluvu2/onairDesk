@@ -23,7 +23,9 @@ const MAX_OVERLAP_MS = 1000;    // 겹침 상한(안전장치)
 const EXPORT_RATE = 44100;
 const EXPORT_LEAD_IN = 0.3;
 const EXPORT_TAIL = 0.6;
-const EXPORT_MAX_SECONDS = 2 * 60 * 60; // 2시간 초과 렌더 방지(메모리 보호)
+const EXPORT_BLOCK_SEC = 60;                // 이만큼 모일 때마다 블록으로 렌더 (메모리는 블록 몇 개 분량만 사용)
+const WAV_MAX_DATA_BYTES = 0xffffffff - 36; // RIFF 크기 한도 ≈ 4GB (스테레오 16bit 44.1kHz로 약 6시간 45분)
+const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 // ---- 마스터 체인 설정 ----
 const MASTER_GAIN = 0.9;
@@ -123,19 +125,13 @@ function computeNextStart(prev, speakerIndex, overlapSec) {
   return start;
 }
 
-/** AudioBuffer → 16bit PCM 스테레오 WAV Blob */
-function encodeWav(audioBuffer) {
-  const sr = audioBuffer.sampleRate;
-  const frames = audioBuffer.length;
-  const left = audioBuffer.getChannelData(0);
-  const right = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : left;
+/** 16bit PCM 스테레오 WAV 헤더 (44바이트) */
+function wavHeader(dataBytes, sampleRate) {
   const numCh = 2;
   const bytesPerSample = 2;
   const blockAlign = numCh * bytesPerSample;
-  const dataBytes = frames * blockAlign;
-  const buf = new ArrayBuffer(44 + dataBytes);
+  const buf = new ArrayBuffer(44);
   const dv = new DataView(buf);
-
   const writeStr = (off, s) => {
     for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i));
   };
@@ -146,34 +142,65 @@ function encodeWav(audioBuffer) {
   dv.setUint32(16, 16, true);          // fmt 청크 크기
   dv.setUint16(20, 1, true);           // PCM
   dv.setUint16(22, numCh, true);
-  dv.setUint32(24, sr, true);
-  dv.setUint32(28, sr * blockAlign, true);
+  dv.setUint32(24, sampleRate, true);
+  dv.setUint32(28, sampleRate * blockAlign, true);
   dv.setUint16(32, blockAlign, true);
   dv.setUint16(34, bytesPerSample * 8, true);
   writeStr(36, "data");
   dv.setUint32(40, dataBytes, true);
+  return buf;
+}
 
+/** 렌더된 블록(AudioBuffer) → 16bit PCM 스테레오 인터리브(리틀 엔디언) ArrayBuffer */
+function pcm16Interleaved(audioBuffer) {
+  const frames = audioBuffer.length;
+  const left = audioBuffer.getChannelData(0);
+  const right = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : left;
+  const out = new ArrayBuffer(frames * 4);
   const conv = (x) => {
     const s = x > 1 ? 1 : x < -1 ? -1 : x || 0;
     return s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
   };
-
-  const littleEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
-  if (littleEndian) {
-    const pcm = new Int16Array(buf, 44, frames * numCh);
+  if (LITTLE_ENDIAN) {
+    const pcm = new Int16Array(out);
     for (let i = 0, j = 0; i < frames; i++, j += 2) {
       pcm[j] = conv(left[i]);
       pcm[j + 1] = conv(right[i]);
     }
   } else {
-    let off = 44;
-    for (let i = 0; i < frames; i++) {
+    const dv = new DataView(out);
+    for (let i = 0, off = 0; i < frames; i++, off += 4) {
       dv.setInt16(off, conv(left[i]), true);
       dv.setInt16(off + 2, conv(right[i]), true);
-      off += 4;
     }
   }
-  return new Blob([buf], { type: "audio/wav" });
+  return out;
+}
+
+/** OfflineAudioContext 렌더 (프로미스/콜백 방식 모두 지원) */
+function renderOffline(offline) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (buf) => {
+      if (!settled) {
+        settled = true;
+        resolve(buf);
+      }
+    };
+    const fail = (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+    offline.oncomplete = (e) => done(e.renderedBuffer);
+    try {
+      const p = offline.startRendering();
+      if (p && typeof p.then === "function") p.then(done, fail);
+    } catch (err) {
+      fail(err);
+    }
+  });
 }
 
 export class AudioEngine extends EventTarget {
@@ -717,6 +744,13 @@ export class AudioEngine extends EventTarget {
     }));
   }
 
+  /** 타임라인에서 그 클립의 음성 참조를 지운다 (긴 회차 메모리 절약 — 예약·재생에는 영향 없음) */
+  releaseClip(id) {
+    for (const c of this._timeline) {
+      if (c.id === id) c.audio = null;
+    }
+  }
+
   // ===================== 레벨 미터 =====================
 
   _measure(analyser, buf) {
@@ -762,51 +796,92 @@ export class AudioEngine extends EventTarget {
 
   // ===================== WAV 내보내기 =====================
 
-  /** 타임라인을 오프라인 렌더 → 스테레오 16bit 44.1kHz WAV Blob */
-  async exportWav({ clips = this.timeline } = {}) {
-    const list = Array.isArray(clips) ? clips.filter((c) => c && c.audio) : [];
-    if (list.length === 0) throw new Error("내보낼 오디오가 없습니다.");
-
+  /**
+   * 스테레오 16bit 44.1kHz WAV Blob.
+   * 클립을 차례로 받으며(getClip이 있으면 i번째 클립을 비동기로 — 지연 합성) 실시간과 같은 규칙으로 시작 시각을 매기고,
+   * 약 60초가 모일 때마다 클립 사이 무음 한가운데서 끊어 그 블록만 오프라인 렌더해 PCM 조각으로 쌓는다.
+   * 마지막에 WAV 헤더를 앞에 붙인다 → 긴 회차도 메모리는 블록 몇 개 분량만 쓴다.
+   */
+  async exportWav({ clips = this.timeline, getClip, clipCount, onProgress } = {}) {
     const OfflineCtor = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
     if (!OfflineCtor) throw new Error("이 브라우저는 오프라인 오디오 렌더링을 지원하지 않습니다.");
+    const lazy = typeof getClip === "function";
+    const list = lazy ? null : Array.isArray(clips) ? clips.filter((c) => c && c.audio) : [];
+    const total = lazy ? Math.max(0, Math.floor(toFiniteNumber(clipCount, 0))) : list.length;
+    if (total === 0) throw new Error("내보낼 오디오가 없습니다.");
 
-    // 채널 구성: setupChannels가 없었다면 클립의 화자 수로 추정
+    // 채널 구성: setupChannels가 없었다면 클립의 화자 수로 추정 (목록을 미리 알 때만)
     let count = this._count;
     let pans = this._pans.slice();
     let gains = this._gains.slice();
     let mutes = this._mutes.slice();
-    const maxSpk = list.reduce((m, c) => Math.max(m, Number.isInteger(c.speakerIndex) ? c.speakerIndex : -1), -1);
-    if (count < maxSpk + 1 && this._timeline.length === 0 && this._scheduled.length === 0 && count <= 1) {
-      count = clamp(maxSpk + 1, 1, 8);
-      pans = defaultPansFor(count);
-      gains = new Array(count).fill(1);
-      mutes = new Array(count).fill(false);
+    if (list) {
+      const maxSpk = list.reduce((m, c) => Math.max(m, Number.isInteger(c.speakerIndex) ? c.speakerIndex : -1), -1);
+      if (count < maxSpk + 1 && this._timeline.length === 0 && this._scheduled.length === 0 && count <= 1) {
+        count = clamp(maxSpk + 1, 1, 8);
+        pans = defaultPansFor(count);
+        gains = new Array(count).fill(1);
+        mutes = new Array(count).fill(false);
+      }
     }
-    const aux = { ...this._aux };
+    const mix = { count, pans, gains, mutes, aux: { ...this._aux } };
+    const overlapSec = this._overlapSec;
 
-    // 1) 예약 계산 (실시간과 동일 규칙, 0.3초 리드인)
-    const prepared = [];
-    let prev = null;
-    for (const c of list) {
+    const parts = [];        // 블록별 PCM Blob 조각
+    let dataBytes = 0;
+    let block = [];          // 현재 블록의 클립 { data, sr, idx, startTime }
+    let blockStart = 0;      // 현재 블록 시작(초, 전체 타임라인 기준)
+    let prev = null;         // 직전 클립 { startTime, endTime, speakerIndex } — 예약 규칙용
+    let maxEnd = 0;          // 지금까지 클립 끝 중 가장 늦은 시각
+    let used = 0;
+
+    const flush = async (endTime) => {
+      const startFrame = Math.round(blockStart * EXPORT_RATE);
+      const endFrame = Math.max(startFrame + 1, Math.round(endTime * EXPORT_RATE));
+      const bytes = (endFrame - startFrame) * 4;
+      if (dataBytes + bytes > WAV_MAX_DATA_BYTES) {
+        throw new Error("내보내기 길이가 WAV 파일 한도(약 6시간 45분)를 넘습니다.");
+      }
+      const rendered = await this._renderBlock(OfflineCtor, mix, block, startFrame, endFrame - startFrame);
+      parts.push(new Blob([pcm16Interleaved(rendered)]));
+      dataBytes += bytes;
+      block = [];
+      blockStart = endFrame / EXPORT_RATE;
+    };
+
+    for (let i = 0; i < total; i++) {
+      const c = lazy ? await getClip(i) : list[i];
+      if (typeof onProgress === "function") {
+        try { onProgress({ done: i + 1, total }); } catch (_) { /* 표시 오류 무시 */ }
+      }
+      if (!c || !c.audio) continue;
       const data = toFloat32(c.audio);
+      if (data.length === 0) continue;
       const sr = validateSampleRate(c.sampleRate);
       const idx = this._resolveIndex(c.speakerIndex, count);
-      const duration = data.length / sr;
-      const startTime = prev ? computeNextStart(prev, idx, this._overlapSec) : EXPORT_LEAD_IN;
-      const endTime = startTime + duration;
-      prepared.push({ data, sr, idx, startTime });
+      const startTime = prev ? computeNextStart(prev, idx, overlapSec) : EXPORT_LEAD_IN;
+      const endTime = startTime + data.length / sr;
+      // 블록이 충분히 길고 앞 클립들과 사이에 무음이 있으면 그 한가운데서 끊는다
+      if (block.length > 0 && maxEnd - blockStart >= EXPORT_BLOCK_SEC && startTime > maxEnd) {
+        await flush((maxEnd + startTime) / 2);
+      }
+      block.push({ data, sr, idx, startTime });
+      used += 1;
       prev = { startTime, endTime, speakerIndex: idx };
+      if (endTime > maxEnd) maxEnd = endTime;
     }
-    const totalSec = prepared.reduce((m, p) => Math.max(m, p.startTime + p.data.length / p.sr), 0) + EXPORT_TAIL;
-    if (totalSec > EXPORT_MAX_SECONDS) throw new Error("내보내기 길이가 너무 깁니다(최대 2시간).");
-    const length = Math.max(1, Math.ceil(totalSec * EXPORT_RATE));
+    if (used === 0) throw new Error("내보낼 오디오가 없습니다.");
+    await flush(maxEnd + EXPORT_TAIL);
+    return new Blob([wavHeader(dataBytes, EXPORT_RATE), ...parts], { type: "audio/wav" });
+  }
 
-    // 2) 오프라인 그래프 구성 (동일 팬/게인/뮤트/컴프레서)
+  /** 블록 하나를 오프라인 렌더 (실시간과 동일한 팬/게인/뮤트/컴프레서) */
+  async _renderBlock(OfflineCtor, mix, block, startFrame, frames) {
     let offline;
     try {
-      offline = new OfflineCtor({ numberOfChannels: 2, length, sampleRate: EXPORT_RATE });
+      offline = new OfflineCtor({ numberOfChannels: 2, length: frames, sampleRate: EXPORT_RATE });
     } catch (_) {
-      offline = new OfflineCtor(2, length, EXPORT_RATE);
+      offline = new OfflineCtor(2, frames, EXPORT_RATE);
     }
     const master = offline.createGain();
     master.gain.value = MASTER_GAIN;
@@ -824,49 +899,20 @@ export class AudioEngine extends EventTarget {
       return input;
     };
     const inputs = [];
-    for (let i = 0; i < count; i++) {
-      inputs.push(makeChain(toFiniteNumber(pans[i], 0), toFiniteNumber(gains[i], 1), !!mutes[i]));
+    for (let i = 0; i < mix.count; i++) {
+      inputs.push(makeChain(toFiniteNumber(mix.pans[i], 0), toFiniteNumber(mix.gains[i], 1), !!mix.mutes[i]));
     }
-    const auxInput = makeChain(aux.pan, aux.gain, aux.muted);
+    const auxInput = makeChain(mix.aux.pan, mix.aux.gain, mix.aux.muted);
 
-    for (const p of prepared) {
-      if (p.data.length === 0) continue;
-      const buffer = createMonoBuffer(offline, p.data, p.sr);
+    const offset = startFrame / EXPORT_RATE;
+    for (const p of block) {
       const src = offline.createBufferSource();
-      src.buffer = buffer;
+      src.buffer = createMonoBuffer(offline, p.data, p.sr);
       src.connect(p.idx === AUX_INDEX ? auxInput : inputs[p.idx] || auxInput);
-      src.start(p.startTime);
+      src.start(Math.max(0, p.startTime - offset));
     }
-
-    // 3) 렌더 (프로미스/콜백 방식 모두 지원)
-    const rendered = await new Promise((resolve, reject) => {
-      let settled = false;
-      const done = (buf) => {
-        if (!settled) {
-          settled = true;
-          resolve(buf);
-        }
-      };
-      offline.oncomplete = (e) => done(e.renderedBuffer);
-      try {
-        const p = offline.startRendering();
-        if (p && typeof p.then === "function") {
-          p.then(done, (err) => {
-            if (!settled) {
-              settled = true;
-              reject(err);
-            }
-          });
-        }
-      } catch (err) {
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
-      }
-    });
+    const rendered = await renderOffline(offline);
     if (!rendered) throw new Error("오디오 렌더링에 실패했습니다.");
-
-    return encodeWav(rendered);
+    return rendered;
   }
 }
