@@ -1,145 +1,97 @@
+/* ==========================================================================
+   ON AIR DESK — 방송 콘솔 스타일시트
+   하드웨어 믹싱 데스크 느낌: 차콜 패널, 각인된 모노스페이스 라벨,
+   세그먼트형 LED 미터, 나사 디테일, 물리 버튼(눌림 상태).
+   ========================================================================== */
 
 /* --------------------------------------------------------------------------
-   21. 마크업 보조 클래스 (index.html 구조용)
+   1. 디자인 토큰
    -------------------------------------------------------------------------- */
-.visually-hidden {
-  position: absolute !important;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
+:root {
+  /* 패널/배경 */
+  --bg: #121314;
+  --panel: #1b1d1f;
+  --panel-2: #232629;
+  --panel-3: #2a2d31;
+  --inset: #0d0e0f;
+  --border: #2f3337;
+  --border-hi: #3b4045;
+  --edge-light: rgba(255, 255, 255, 0.05);
+  --edge-dark: rgba(0, 0, 0, 0.55);
+
+  /* 텍스트 */
+  --text: #e9e6df;
+  --text-dim: #9a9790;
+  --text-faint: #6b6963;
+
+  /* LED / 신호색 */
+  --amber: #ffb000;
+  --amber-dim: #5a3f05;
+  --red: #ff3b30;
+  --red-dim: #3a1513;
+  --green: #39d353;
+  --green-dim: #12361a;
+
+  /* 채널 색 */
+  --ch-0: #ffb000;
+  --ch-1: #4fc3f7;
+  --ch-2: #a5d66f;
+  --ch-3: #ff7aa2;
+  --ch-4: #b39dff;
+  --ch-5: #45d6c0;
+  --ch-ad: #c9c4b8;
+
+  /* 타이포 */
+  --font-sans: "Pretendard Variable", "Pretendard", -apple-system, BlinkMacSystemFont,
+    "Apple SD Gothic Neo", "Noto Sans KR", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono",
+    "D2Coding", monospace;
+
+  /* 치수 */
+  --radius: 4px;
+  --radius-sm: 3px;
+  --gap: 14px;
+  --side-w: 360px;
+
+  /* 나사 디테일 (radial-gradient) */
+  --screw: radial-gradient(circle at 35% 35%, #6d7278 0 1px, #474b50 1.6px, #2a2d30 3.2px, transparent 3.6px);
+
+  /* 세그먼트 LED 패턴 */
+  --led-gap: rgba(0, 0, 0, 0.75);
+
+  color-scheme: dark;
+}
+
+/* --------------------------------------------------------------------------
+   2. 리셋 / 기본
+   -------------------------------------------------------------------------- */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+html,
+body {
+  margin: 0;
   padding: 0;
-  border: 0;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  clip-path: inset(50%);
-  white-space: nowrap;
 }
 
-/* 각인 라벨 (TIME / TTS ENGINE / TOKENS / RUNDOWN / CHANNELS / TRANSCRIPT …) */
-.panel-label {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.2em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  text-shadow: 0 -1px 0 rgba(0, 0, 0, 0.8), 0 1px 0 rgba(255, 255, 255, 0.04);
-}
-
-.outline-panel > .panel-label,
-.console > .panel-label,
-.transcript-panel > .panel-label,
-.desk-foot > .panel-label {
-  display: block;
-  margin-bottom: 6px;
-}
-
-/* 헤더: 가로 한 줄로 정렬 */
-.header-brand {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
-.brand-text {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.brand-sub {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.22em;
-  color: var(--text-faint);
-}
-
-.header-clock,
-.engine-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.header-engine {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 170px;
-}
-
-.header-tokens {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.token-meter {
-  display: flex;
-  gap: 8px;
-  margin: 0;
-}
-
-.token-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  margin: 0;
-}
-
-.token-cell dt {
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  letter-spacing: 0.18em;
-  color: var(--text-faint);
-}
-
-.token-cell dd {
-  margin: 0;
-}
-
-.header-connect {
-  margin-left: auto;
-}
-
-.desk-header > .screw {
-  position: absolute;
-  width: 8px;
-  height: 8px;
-  background: var(--screw);
-  pointer-events: none;
-}
-
-.desk-header > .screw-tl {
-  top: 6px;
-  left: 6px;
-}
-
-.desk-header > .screw-tr {
-  top: 6px;
-  right: 6px;
-}
-
-/* 다시 듣기 툴바 */
-.library-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.library-toolbar .library-search {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.noscript-banner {
-  padding: 12px 16px;
-  background: var(--red-dim);
-  border-bottom: 1px solid var(--red);
-  color: var(--text);
-  text-align: center;
-}
-px 3px),
+body {
+  min-height: 100vh;
+  background-color: var(--bg);
+  /* 미세한 브러시드 패널 질감 */
+  background-image:
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.012) 0 1px, transparent 1px 3px),
     radial-gradient(ellipse at 50% -20%, rgba(255, 176, 0, 0.05), transparent 60%);
   color: var(--text);
   font-family: var(--font-sans);
@@ -1511,6 +1463,11 @@ button:disabled {
   min-height: 38px;
 }
 
+/* 아이콘은 아래의 CSS 도형(LED 색)으로 그린다 — 마크업의 SVG는 숨겨 중복 표시를 막음 */
+.transport .icon {
+  display: none;
+}
+
 #btnPlay::before,
 #btnPause::before,
 #btnStop::before,
@@ -2213,4 +2170,145 @@ button:disabled {
   .strip-meter-fill {
     background: Highlight;
   }
+}
+
+/* --------------------------------------------------------------------------
+   21. 마크업 보조 클래스 (index.html 구조용)
+   -------------------------------------------------------------------------- */
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 각인 라벨 (TIME / TTS ENGINE / TOKENS / RUNDOWN / CHANNELS / TRANSCRIPT …) */
+.panel-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  text-shadow: 0 -1px 0 rgba(0, 0, 0, 0.8), 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.outline-panel > .panel-label,
+.console > .panel-label,
+.transcript-panel > .panel-label,
+.desk-foot > .panel-label {
+  display: block;
+  margin-bottom: 6px;
+}
+
+/* 헤더: 가로 한 줄로 정렬 */
+.header-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.brand-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.22em;
+  color: var(--text-faint);
+}
+
+.header-clock,
+.engine-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.header-engine {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 170px;
+}
+
+.header-tokens {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.token-meter {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+}
+
+.token-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+}
+
+.token-cell dt {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.18em;
+  color: var(--text-faint);
+}
+
+.token-cell dd {
+  margin: 0;
+}
+
+.header-connect {
+  margin-left: auto;
+}
+
+.desk-header > .screw {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  background: var(--screw);
+  pointer-events: none;
+}
+
+.desk-header > .screw-tl {
+  top: 6px;
+  left: 6px;
+}
+
+.desk-header > .screw-tr {
+  top: 6px;
+  right: 6px;
+}
+
+/* 다시 듣기 툴바 */
+.library-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.library-toolbar .library-search {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.noscript-banner {
+  padding: 12px 16px;
+  background: var(--red-dim);
+  border-bottom: 1px solid var(--red);
+  color: var(--text);
+  text-align: center;
 }
