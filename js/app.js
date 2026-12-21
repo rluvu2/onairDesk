@@ -139,6 +139,10 @@ const BACKPRESSURE_POLL_MS = 300;
 // 긴 회차(예상 길이가 이 분을 넘으면): 재생이 끝난 줄의 음성을 메모리에서 비운다 — WAV 내보내기 때 다시 합성
 const LONG_SHOW_MINUTES_DESKTOP = 40;
 const LONG_SHOW_MINUTES_MOBILE = 12;
+// 모바일 파일 재생: 예상 길이가 이 분을 넘으면 파일을 모노로 (메모리 절반)
+const FILE_STEREO_MAX_MINUTES = 60;
+// 재생 중인 파일이 '전체'가 될 때 남은 길이가 이 초 이상이면 안내 토스트
+const FILE_COMPLETE_TOAST_MIN_SEC = 30;
 // 첫 구간 일괄 생성(prefill) 요청이 일시 오류로 실패했을 때 다시 시도하는 횟수
 const PREFILL_RETRIES = 1;
 const TURN_RETRIES = 2;
@@ -192,6 +196,10 @@ const state = {
   suggest: { cache: new Map(), declined: new Set(), shown: null, waiting: false, loadingId: "", lastId: "", unsupported: false, timer: 0 },
   tts: { initPromise: null, ready: false, failed: false, backend: "", cached: null },
   wake: { enabled: false, sentinel: null, requesting: false },
+  hiddenAt: 0,                // 마지막으로 화면이 숨겨진 시각 (performance.now)
+  ttsCancelGen: 0,            // 합성 대기 취소 세대 (정지 시 증가)
+  fileNoted: false,           // 파일 재생 안내 로그를 남김
+  fileRun: null,              // 파일 재생을 마지막으로 시작한 실행 (파일 완성을 받아 보관)
   autoFollow: true,
   programmaticScrollUntil: 0,
   toastTimer: 0,
@@ -670,6 +678,9 @@ function onStripChange(e) {
   const program = state.program;
   if (!program || !program.speakers[idx] || !VOICES.includes(target.value)) return;
   program.speakers[idx].voice = target.value;
+  // 다 만들어 둔 음성 파일은 이전 보이스이므로 버린다 (진행 중인 실행의 파일도 보관하지 않음)
+  program.file = null;
+  if (state.run && state.run.program === program) state.run.voicesChanged = true;
   addLog("info", `${program.speakers[idx].name} 보이스를 ${VOICE_LABELS[target.value]}(으)로 바꿨습니다 (아직 합성하지 않은 줄부터 적용).`);
 }
 
@@ -1073,6 +1084,8 @@ function tickClock() {
   try {
     dom.clock.dateTime = d.toISOString();
   } catch { /* noop */ }
+  // 모바일 파일 재생: '화면을 꺼도 약 N분 재생' 안내를 1초마다 갱신 (일시정지 중엔 생략)
+  if (state.run && fileMode() && audio.state !== "paused") renderStatus();
 }
 
 function setTokenMeter(t) {
@@ -1120,6 +1133,10 @@ function renderStatus() {
   else if (state.run) {
     text = state.run.statusText || "진행 중";
     if (audio && audio.state === "paused") text = `일시정지 · ${text}`;
+    else {
+      const note = fileStatusNote();
+      if (note) text = `${note} · ${text}`; // 한 줄 말줄임이라 안내를 앞에
+    }
   } else if (state.starting) text = "준비 중…";
   else text = state.idleStatus || "대기";
   if (dom.transportStatus) dom.transportStatus.textContent = text;
@@ -1248,11 +1265,15 @@ function renderWakeLockButton() {
   b.setAttribute("aria-pressed", state.wake.enabled ? "true" : "false");
   b.title = state.wake.enabled
     ? "재생하는 동안 화면을 켜 둡니다 (누르면 끔)"
-    : "꺼짐 — 화면이 꺼지면 휴대폰에서는 재생이 멈출 수 있습니다";
+    : fileMode()
+      ? "꺼짐 — 화면이 꺼지면 새 음성 합성이 멈춥니다 (만들어 둔 부분까지는 재생)"
+      : "꺼짐 — 화면이 꺼지면 휴대폰에서는 재생이 멈출 수 있습니다";
 }
 
+// 파일 재생은 전체 파일이 재생되기 시작하면 화면을 꺼도 되므로 그 실행 동안은 다시 잡지 않는다
 function wakeLockWanted() {
   return state.wake.enabled && !state.wake.blocked && !!state.run && !!audio
+    && !state.run.fileCompleteNoted
     && audio.state !== "paused" && document.visibilityState === "visible";
 }
 
@@ -1294,22 +1315,33 @@ function toggleWakeLock() {
   syncWakeLock();
   showToast(state.wake.enabled
     ? "재생하는 동안 화면을 켜 둡니다."
-    : "화면 켜두기를 껐습니다. 휴대폰은 화면이 꺼지면 재생이 멈출 수 있습니다.");
+    : fileMode()
+      ? "화면 켜두기를 껐습니다. 화면이 꺼지면 새 음성 합성이 멈추고, 만들어 둔 부분까지만 재생됩니다."
+      : "화면 켜두기를 껐습니다. 휴대폰은 화면이 꺼지면 재생이 멈출 수 있습니다.");
 }
 
 function onVisibilityChange() {
-  if (document.visibilityState !== "visible") return;
+  if (document.visibilityState === "hidden") {
+    state.hiddenAt = performance.now();
+    // 모바일: 숨겨진 동안은 새 합성 작업을 워커로 보내지 않는다 (백그라운드 GPU 작업 실패 방지)
+    if (IS_MOBILE && tts) tts.holdDispatch(true);
+    return;
+  }
+  if (IS_MOBILE && tts) tts.holdDispatch(false);
   state.wake.blocked = false;
   // 화면이 다시 켜지면: 운영체제가 멈춘 오디오를 깨우고 화면 켜두기를 다시 요청
   if (state.run && audio) audio.wake();
   syncWakeLock();
+  if (state.run) renderStatus();
 }
 
 async function resumeOrPlay() {
   if (state.run && audio.state === "paused") {
     try {
+      // 재개는 제스처 안에서 바로 (모바일 파일 재생은 await 뒤에 재생하면 막힐 수 있다)
+      const resumed = audio.resume();
       await audio.unlock();
-      audio.resume();
+      await resumed;
     } catch (err) {
       reportError(err, "재생을 재개하지 못했습니다");
     }
@@ -1725,9 +1757,32 @@ function onTTSProgress(e) {
 }
 
 function cancelTTSPending() {
+  state.ttsCancelGen += 1; // 화면 복귀를 기다리는 재시도도 취소
   try {
     if (tts) tts.cancelPending();
   } catch { /* noop */ }
+}
+
+function cancelledError() {
+  const err = new Error("합성이 취소되었습니다.");
+  err.name = "CancelledError";
+  return err;
+}
+
+// 화면이 다시 보일 때까지 대기
+function waitUntilVisible() {
+  return new Promise((resolve) => {
+    if (document.visibilityState !== "hidden") {
+      resolve();
+      return;
+    }
+    const on = () => {
+      if (document.visibilityState === "hidden") return;
+      document.removeEventListener("visibilitychange", on);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", on);
+  });
 }
 
 // 줄 오디오 확보: 같은 보이스로 합성된 결과가 있으면 재사용
@@ -1741,12 +1796,20 @@ function ensureAudio(program, entry) {
   const lang = program.lang || state.settings.language;
   const p = (async () => {
     await ensureTTSReady();
-    const res = await tts.synthesize(text, {
-      voice,
-      lang,
-      speed: state.settings.ttsSpeed,
-      steps: state.settings.ttsSteps,
-    });
+    const opts = { voice, lang, speed: state.settings.ttsSpeed, steps: state.settings.ttsSteps };
+    const startedAt = performance.now();
+    let res;
+    try {
+      res = await tts.synthesize(text, opts);
+    } catch (err) {
+      // 모바일: 화면이 숨겨진 동안(또는 작업 중 숨겨졌다가) 실패한 합성은 화면이 다시 보일 때 한 번 더
+      const hiddenDuring = document.visibilityState === "hidden" || state.hiddenAt >= startedAt;
+      if (!IS_MOBILE || isCancelled(err) || !hiddenDuring) throw err;
+      const gen = state.ttsCancelGen;
+      await waitUntilVisible();
+      if (gen !== state.ttsCancelGen) throw cancelledError();
+      res = await tts.synthesize(text, opts);
+    }
     if (!res || !(res.audio instanceof Float32Array) || res.audio.length === 0) {
       throw new Error("합성 결과가 비어 있습니다.");
     }
@@ -1771,6 +1834,80 @@ function hasFreshAudio(program, entry) {
   return !!entry.audio && entry.voiceUsed === resolveVoice(program, entry.line);
 }
 
+/* ===== 모바일 파일 재생 (화면 꺼짐 재생, 4.8) ===== */
+function fileMode() {
+  return !!audio && audio.outputMode === "file";
+}
+
+// 실행 시작 시: 예상 길이(계획 줄 수 × 대화 한 턴 길이)가 길면 파일을 모노로 (메모리 절반)
+function prepareFileOutput(run) {
+  const program = run && run.program;
+  if (!fileMode() || !program) return;
+  state.fileRun = run; // 파일 완성은 실행이 끝난 직후에 올 수도 있어 따로 기억
+  const lines = toInt(program.plannedLines, 0) || program.entries.length;
+  const minutes = (lines * state.lengthCfg.secPerTurn) / 60;
+  audio.setFileOptions({ channels: minutes > FILE_STEREO_MAX_MINUTES ? 1 : 2 });
+  if (!state.fileNoted) {
+    state.fileNoted = true;
+    addLog("info", "휴대폰에서는 만든 음성을 파일로 이어 붙여 재생합니다 — 만들어 둔 만큼은 화면을 꺼도 재생됩니다.");
+  }
+}
+
+// 보관한 파일이 지금 보이스 구성과 같은지 비교하는 키
+function voiceKeyOf(program) {
+  return program.speakers.map((s) => s.voice).join(",");
+}
+
+function validStoredFile(program) {
+  const f = program && program.file;
+  return f && f.blob && f.voiceKey === voiceKeyOf(program) ? f : null;
+}
+
+// 상태 표시 앞 안내: 재생 중인 파일의 남은 길이 = 화면을 꺼도 들을 수 있는 길이
+function fileStatusNote() {
+  if (!fileMode() || !state.run) return "";
+  const st = audio.fileStatus;
+  if (!st || !st.active || !st.started) return "";
+  if (st.complete) return "화면을 꺼도 끝까지 재생";
+  const min = Math.floor(st.remaining / 60);
+  return min >= 1 ? `화면을 꺼도 약 ${min}분 재생` : "화면을 켜 두세요";
+}
+
+// 파일 상태(재생 시작·교체·완성) → 다 만든 파일 보관, 완성 안내, 화면 켜둠 해제
+function onFileStatus(e) {
+  const run = state.fileRun;
+  if (!run || !run.program) return;
+  const program = run.program;
+  if (!run.fileStored && !run.aborted && !run.voicesChanged && !run.synthFailed) {
+    const file = audio.completeFile();
+    const speakable = program.entries.filter((en) => hasSpeakableText(en)).length;
+    if (file && file.clips.length === speakable && file.clips.every((c) => c.meta && c.meta.runToken === run.token)) {
+      program.file = { ...file, voiceKey: voiceKeyOf(program) };
+      run.fileStored = true;
+      addLog("info", `전체 음성 파일 완성 (약 ${Math.max(1, Math.round(file.duration / 60))}분 · ${(file.blob.size / 1048576).toFixed(1)}MB) — 다시 재생·내보내기에 그대로 씁니다.`);
+    }
+  }
+  if (state.run !== run) return;
+  const st = (e && e.detail) || audio.fileStatus;
+  if (st && st.complete && !run.fileCompleteNoted) {
+    run.fileCompleteNoted = true;
+    if (st.remaining >= FILE_COMPLETE_TOAST_MIN_SEC) {
+      showToast("전체 음성이 준비됐어요. 이제 화면을 꺼도 끝까지 재생됩니다.");
+      addLog("info", "전체 음성 파일로 재생 중 — 이제 화면을 꺼도 끝까지 재생됩니다.");
+    }
+    syncWakeLock(); // 화면 켜둠 해제 (이 실행 동안 다시 잡지 않음)
+  }
+  renderStatus();
+}
+
+function onPlayBlocked(e) {
+  const d = (e && e.detail) || {};
+  const reason = d.reason ? ` (${d.reason})` : "";
+  addLog("warn", d.kind === "error" ? `음성 파일 재생 오류${reason}` : `재생이 막혔습니다${reason}`);
+  showToast("재생이 멈췄습니다. 재생 버튼을 눌러 주세요.", "warn");
+  updateAll();
+}
+
 /* ===== 실행(run) 관리 ===== */
 function createRun(kind) {
   return {
@@ -1784,9 +1921,13 @@ function createRun(kind) {
     finishSent: false,
     generationDone: false,
     synthErrors: 0,
+    synthFailed: false,       // 합성·예약에 실패한 줄이 있음 (그 실행의 파일은 보관하지 않음)
     statusText: "",
     lastEnqueueAt: 0,
     lastDrainAt: 0,
+    voicesChanged: false,     // 실행 중 보이스를 바꿈 (파일 재생: 보관하지 않음)
+    fileStored: false,        // 다 만든 파일을 program.file로 보관함
+    fileCompleteNoted: false, // 재생 중인 파일이 '전체'가 됨 (안내·화면 켜둠 해제 완료)
   };
 }
 
@@ -1847,6 +1988,8 @@ function reconcileIdle(run) {
 }
 
 async function waitForBufferRoom(run) {
+  // 모바일 파일 재생: 백프레셔 없이 최대한 앞서 만든다 (파일을 빨리 완성해 화면을 꺼도 끝까지 재생되게)
+  if (fileMode()) return isRunActive(run);
   while (isRunActive(run)) {
     const program = run.program;
     let unplayed = 0;
@@ -1899,6 +2042,7 @@ function scheduleEntry(run, entry) {
         }
         setEntryStatus(entry, "error");
         run.synthErrors += 1;
+        run.synthFailed = true;
         addLog("error", `#${pad2(entry.seq + 1)} 음성 합성 실패: ${describeError(res.err)}`);
         if (run.synthErrors >= 3) {
           showToast("음성 합성이 연속으로 실패해 진행을 중단합니다. 페이지를 새로고침한 뒤 다시 시도해 보세요.", "error");
@@ -1917,8 +2061,11 @@ function scheduleEntry(run, entry) {
         });
         run.lastEnqueueAt = performance.now();
         setEntryStatus(entry, "ready");
+        // 파일 재생: 엔진이 렌더할 때까지 들고 있다가 놓으므로 줄 음성은 바로 비운다
+        if (fileMode()) releaseEntryAudio(entry);
       } catch (err) {
         setEntryStatus(entry, "error");
+        run.synthFailed = true;
         addLog("error", `#${pad2(entry.seq + 1)} 재생 예약 실패: ${describeError(err)}`);
       }
     })
@@ -1929,6 +2076,14 @@ async function waitForPlaybackEnd(run) {
   try {
     await run.chain;
   } catch { /* 체인 내부에서 처리됨 */ }
+  // 이번 실행의 줄을 다 넣었음 → 파일 재생은 남은 줄을 렌더해 파일을 '전체'로 완성
+  if (isRunActive(run)) {
+    try {
+      audio.endStream();
+    } catch (err) {
+      addLog("warn", `음성 파일 마무리 오류: ${describeError(err)}`);
+    }
+  }
   let idleSince = 0;
   while (isRunActive(run)) {
     const mine = run.program ? run.program.entries.filter((e) => e.runToken === run.token) : [];
@@ -2062,7 +2217,8 @@ function onLineEnd(ev) {
   if (entry.status === "playing" || entry.status === "ready") setEntryStatus(entry, "done");
   syncPlayingIndicators();
   const program = state.program;
-  if (program && isLongShow(program)) {
+  // (모바일 파일 재생은 엔진에 넘길 때 이미 비웠다)
+  if (program && isLongShow(program) && !fileMode()) {
     releaseEntryAudio(entry);
     const id = ev && ev.detail && ev.detail.id;
     if (id) audio.releaseClip(id);
@@ -2267,6 +2423,7 @@ async function runLive(run, data) {
   state.program = program;
   if (!program.plannedLines) program.plannedLines = program.episode.targetTurns;
   if (!run.episodeId) throw new GasError("BAD_RESPONSE", "회차 ID가 없습니다.");
+  prepareFileOutput(run);
 
   setProgramHeader(program.episode.title, program.episode.topic);
   setProgramCover(program);
@@ -2549,6 +2706,7 @@ async function runReuse(run, data) {
   try {
     audio.setupChannels(program.speakers.length);
     audio.setOverlap(state.settings.overlapMs);
+    prepareFileOutput(run);
   } catch (err) {
     addLog("warn", `오디오 채널 설정 오류: ${describeError(err)}`);
   }
@@ -2683,16 +2841,23 @@ async function startReplayPlayback() {
     reportError(err, "오디오를 시작할 수 없습니다");
     return;
   }
-  startPreload();
+  // 모바일: 다 만들어 둔 파일이 있고 보이스가 그대로면 합성 없이 그 파일을 처음부터
+  const stored = fileMode() ? validStoredFile(program) : null;
+  if (!stored) startPreload();
 
   const run = createRun("replay");
   run.program = program;
   run.statusText = "다시 듣기 재생 중";
   state.run = run;
+  if (stored) {
+    await playStoredFile(run, program, stored);
+    return;
+  }
   try {
     audio.reset();
     audio.setupChannels(program.speakers.length);
     audio.setOverlap(state.settings.overlapMs);
+    prepareFileOutput(run);
   } catch (err) {
     addLog("warn", `오디오 채널 설정 오류: ${describeError(err)}`);
   }
@@ -2709,6 +2874,40 @@ async function startReplayPlayback() {
     }
     if (!isRunActive(run)) return;
     run.statusText = "다시 듣기 · 남은 대사 재생 중";
+    renderStatus();
+    await waitForPlaybackEnd(run);
+    if (!isRunActive(run)) return;
+    state.idleStatus = "다시 듣기 완료 · WAV 내보내기 가능";
+    addLog("info", "다시 듣기 완료");
+    endRun(run);
+  } catch (err) {
+    reportError(err, "다시 듣기 중 오류");
+    if (state.run === run) stopRun();
+  }
+}
+
+// 보관한 전체 파일을 처음부터 재생 (합성 없음)
+async function playStoredFile(run, program, file) {
+  run.fileStored = true;
+  run.fileCompleteNoted = true; // 처음부터 전체 파일 — 완성 안내 없이 화면 켜둠도 잡지 않음
+  try {
+    audio.reset();
+    audio.setupChannels(program.speakers.length);
+  } catch (err) {
+    addLog("warn", `오디오 채널 설정 오류: ${describeError(err)}`);
+  }
+  const inFile = new Set(file.clips.map((c) => c.meta && c.meta.seq));
+  for (const e of program.entries) {
+    e.runToken = run.token;
+    setEntryStatus(e, inFile.has(e.seq) ? "ready" : "idle");
+  }
+  state.autoFollow = true;
+  refreshStrips();
+  updateAll();
+  addLog("info", `다시 듣기 시작 — 「${program.episode.title}」 (만들어 둔 음성 파일, 합성 없음)`);
+  try {
+    audio.playFile(file, { mapMeta: (meta) => ({ ...meta, runToken: run.token }) });
+    run.statusText = "다시 듣기 재생 중";
     renderStatus();
     await waitForPlaybackEnd(run);
     if (!isRunActive(run)) return;
@@ -3018,6 +3217,15 @@ function downloadBlob(blob, name) {
 async function exportProgram() {
   const program = state.program;
   if (!program || state.run || state.exporting || state.starting || !program.entries.length) return;
+  // 모바일: 다 만들어 둔 파일이 있고 보이스가 그대로면 그 파일을 그대로 저장 (22.05kHz)
+  const stored = fileMode() ? validStoredFile(program) : null;
+  if (stored) {
+    const name = exportFileName(program);
+    downloadBlob(stored.blob, name);
+    showToast(`WAV 파일을 저장했습니다: ${name}`);
+    addLog("info", `WAV 내보내기 완료 (만들어 둔 음성 파일 · ${(stored.blob.size / 1048576).toFixed(1)}MB · ${(stored.sampleRate / 1000).toFixed(2)}kHz)`);
+    return;
+  }
   try {
     await audio.unlock();
   } catch { /* 내보내기는 OfflineAudioContext로 동작 */ }
@@ -3372,6 +3580,8 @@ function wireEvents() {
   audio.addEventListener("lineend", onLineEnd);
   audio.addEventListener("drain", onDrain);
   audio.addEventListener("statechange", onAudioStateChange);
+  audio.addEventListener("filestatus", onFileStatus);
+  audio.addEventListener("playblocked", onPlayBlocked);
   audio.addEventListener("outputchange", (e) => {
     const reason = e.detail && e.detail.reason ? ` (${e.detail.reason})` : "";
     addLog("warn", `모바일 오디오 출력 경로를 쓸 수 없어 기본 출력으로 재생합니다${reason}`);
@@ -3455,9 +3665,9 @@ function boot() {
 
   gas = new GasClient({ url: effectiveUrl(), pin: state.conn.pin });
   audio = new AudioEngine();
-  // 모바일: 숨은 미디어 요소로 출력 → 화면이 꺼지거나 무음 스위치가 켜져도 덜 끊긴다
+  // 모바일: 만든 음성을 파일로 이어 붙여 일반 미디어 재생 → 화면이 꺼지거나 다른 앱으로 가도 계속 재생
   try {
-    audio.setOutputMode(IS_MOBILE ? "element" : "direct");
+    audio.setOutputMode(IS_MOBILE ? "file" : "direct");
   } catch { /* noop */ }
   try {
     tts = new TTSManager();
