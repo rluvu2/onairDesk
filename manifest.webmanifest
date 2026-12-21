@@ -1,0 +1,19 @@
+{
+  "name": "ON AIR DESK — AI 실시간 팟캐스트 스튜디오",
+  "short_name": "ON AIR DESK",
+  "description": "주제만 정하면 AI 출연진이 지금 바로 방송합니다.",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#121314",
+  "theme_color": "#121314",
+  "categories": ["entertainment", "music"],
+  "icons": [
+    { "src": "assets/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "assets/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "assets/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
