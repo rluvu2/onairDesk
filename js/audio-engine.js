@@ -1,6 +1,8 @@
 // 오디오 엔진 — Web Audio API 기반 재생 큐, 화자별 패닝, 화자 교대 오버랩, WAV 내보내기
 // 신호 흐름: source → gain → panner → analyser → master gain → compressor → destination
 // 광고(speakerIndex -1)는 센터에 고정된 AUX 채널로 라우팅한다.
+// file 출력(모바일): 같은 체인으로 약 1분씩 오프라인 렌더해 22.05kHz WAV 파일로 이어 붙이고,
+// 숨은 <audio src=blob>로 재생한다 — 화면이 꺼져도 운영체제가 일반 오디오 파일처럼 계속 재생한다.
 
 export const DEFAULT_PANS = {
   1: [0],
@@ -27,10 +29,24 @@ const EXPORT_BLOCK_SEC = 60;                // 이만큼 모일 때마다 블록
 const WAV_MAX_DATA_BYTES = 0xffffffff - 36; // RIFF 크기 한도 ≈ 4GB (스테레오 16bit 44.1kHz로 약 6시간 45분)
 const LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
+// ---- 파일 재생(file 출력, 모바일) 상수 ----
+const FILE_RATE = 22050;                    // 파일 샘플레이트 (44.1kHz로 렌더한 뒤 1/2 데시메이션)
+const FILE_BLOCK_SEC = 60;                  // 이만큼 모이면 블록으로 렌더
+const FILE_MAX_BLOCK_SEC = 120;             // 한 번에 렌더할 최대 길이 (넘으면 나눔)
+const FILE_LOW_WATER_SEC = 25;              // 재생 위치보다 앞선 렌더 분량이 이보다 적으면 바로 렌더
+const FILE_SWAP_REMAIN_SEC = 40;            // 재생 중인 파일의 남은 길이가 이보다 적으면 새 파일로 교체
+const FILE_SWAP_GROW_SEC = 120;             // 새 파일이 이만큼 길어지면 교체
+const FILE_SWAP_GAP_SEC = 0.12;             // 화면이 보일 때는 줄 사이 무음이 이만큼 남았을 때만 교체
+const FILE_LOAD_TIMEOUT_MS = 15000;
+const FILE_MAX_OVERLAP_SEC = TURN_GAP - 0.04; // 파일 타임라인에서는 줄이 겹치지 않게 (블록을 무음에서 끊기 위해)
+const FILE_HALF_BAND_TAPS = 63;             // 데시메이션 하프밴드 FIR 길이 (블랙먼 창)
+const ENV_RATE = 20;                        // 클립 레벨 포락선: 초당 값 수 (50ms RMS)
+
 // ---- 마스터 체인 설정 ----
 const MASTER_GAIN = 0.9;
 const LEVEL_FLOOR_DB = -60;
 const LEVEL_DECAY = 0.85;
+const ENV_ANALYSER_SCALE = 0.7;             // 포락선을 실시간 분석기(팬 뒤 모노 다운믹스) 수준에 맞추는 배율
 
 const AUX_INDEX = -1;
 
@@ -125,9 +141,8 @@ function computeNextStart(prev, speakerIndex, overlapSec) {
   return start;
 }
 
-/** 16bit PCM 스테레오 WAV 헤더 (44바이트) */
-function wavHeader(dataBytes, sampleRate) {
-  const numCh = 2;
+/** 16bit PCM WAV 헤더 (44바이트, 기본 스테레오) */
+function wavHeader(dataBytes, sampleRate, numCh = 2) {
   const bytesPerSample = 2;
   const blockAlign = numCh * bytesPerSample;
   const buf = new ArrayBuffer(44);
@@ -151,16 +166,19 @@ function wavHeader(dataBytes, sampleRate) {
   return buf;
 }
 
+/** -1..1 실수 → 16bit 정수 (넘치면 자름) */
+function toInt16(x) {
+  const s = x > 1 ? 1 : x < -1 ? -1 : x || 0;
+  return s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+}
+
 /** 렌더된 블록(AudioBuffer) → 16bit PCM 스테레오 인터리브(리틀 엔디언) ArrayBuffer */
 function pcm16Interleaved(audioBuffer) {
   const frames = audioBuffer.length;
   const left = audioBuffer.getChannelData(0);
   const right = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : left;
   const out = new ArrayBuffer(frames * 4);
-  const conv = (x) => {
-    const s = x > 1 ? 1 : x < -1 ? -1 : x || 0;
-    return s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
-  };
+  const conv = toInt16;
   if (LITTLE_ENDIAN) {
     const pcm = new Int16Array(out);
     for (let i = 0, j = 0; i < frames; i++, j += 2) {
@@ -203,6 +221,148 @@ function renderOffline(offline) {
   });
 }
 
+// ===================== 파일 재생(file 출력) 도우미 =====================
+
+let halfBand = null;
+
+/**
+ * 2:1 데시메이션용 하프밴드 FIR (블랙먼 창 sinc, 차단 = 출력 나이퀴스트).
+ * 하프밴드는 중심을 뺀 짝수 오프셋 계수가 0이므로 중심 + 홀수 오프셋 계수만 보관한다.
+ */
+function halfBandFilter() {
+  if (halfBand) return halfBand;
+  const n = FILE_HALF_BAND_TAPS;
+  const c = (n - 1) / 2;
+  const coef = (k) => {
+    const sinc = k === 0 ? 0.5 : Math.sin((Math.PI * k) / 2) / (Math.PI * k);
+    const i = k + c;
+    const w = 0.42 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1)) + 0.08 * Math.cos((4 * Math.PI * i) / (n - 1));
+    return sinc * w;
+  };
+  const center = coef(0);
+  const odd = [];
+  for (let k = 1; k <= c; k += 2) odd.push(coef(k));
+  // 직류 이득 1로 정규화 (쓰는 계수 기준)
+  const sum = center + 2 * odd.reduce((s, v) => s + v, 0);
+  halfBand = { center: center / sum, odd: Float32Array.from(odd, (v) => v / sum), reach: c };
+  return halfBand;
+}
+
+/** 44.1kHz → 22.05kHz: 하프밴드 FIR로 거른 뒤 짝수 샘플만 (지연 없음, 입력 바깥은 0) */
+function decimate2(input, outLen) {
+  const { center, odd, reach } = halfBandFilter();
+  const n = input.length;
+  const taps = odd.length;
+  const out = new Float32Array(outLen);
+  for (let o = 0; o < outLen; o++) {
+    const i = o * 2;
+    let acc = i < n ? center * input[i] : 0;
+    if (i - reach >= 0 && i + reach < n) {
+      for (let j = 0, k = 1; j < taps; j++, k += 2) acc += odd[j] * (input[i - k] + input[i + k]);
+    } else {
+      for (let j = 0, k = 1; j < taps; j++, k += 2) {
+        const a = i - k;
+        const b = i + k;
+        acc += odd[j] * ((a >= 0 && a < n ? input[a] : 0) + (b >= 0 && b < n ? input[b] : 0));
+      }
+    }
+    out[o] = acc;
+  }
+  return out;
+}
+
+/** 두 채널(같은 길이) → 16bit PCM. channels 1이면 (L+R)/√2 모노, 2면 인터리브 */
+function pcm16FromChannels(left, right, channels) {
+  const frames = left.length;
+  const out = new ArrayBuffer(frames * 2 * channels);
+  if (LITTLE_ENDIAN) {
+    const pcm = new Int16Array(out);
+    if (channels === 1) {
+      for (let i = 0; i < frames; i++) pcm[i] = toInt16((left[i] + right[i]) * Math.SQRT1_2);
+    } else {
+      for (let i = 0, j = 0; i < frames; i++, j += 2) {
+        pcm[j] = toInt16(left[i]);
+        pcm[j + 1] = toInt16(right[i]);
+      }
+    }
+  } else {
+    const dv = new DataView(out);
+    if (channels === 1) {
+      for (let i = 0; i < frames; i++) dv.setInt16(i * 2, toInt16((left[i] + right[i]) * Math.SQRT1_2), true);
+    } else {
+      for (let i = 0, off = 0; i < frames; i++, off += 4) {
+        dv.setInt16(off, toInt16(left[i]), true);
+        dv.setInt16(off + 2, toInt16(right[i]), true);
+      }
+    }
+  }
+  return out;
+}
+
+/** RMS → 0..1 (dB 스케일, 레벨 미터와 같은 매핑) */
+function rmsToLevel(rms) {
+  if (!(rms > 1e-6)) return 0;
+  const db = 20 * Math.log10(rms);
+  return clamp((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB, 0, 1);
+}
+
+/** 클립 레벨 포락선 (50ms RMS → 0..1) — 파일 재생 중 VU 표시용 */
+function levelEnvelope(data, sr) {
+  const win = Math.max(1, Math.round(sr / ENV_RATE));
+  const n = Math.max(1, Math.ceil(data.length / win));
+  const env = new Float32Array(n);
+  for (let w = 0; w < n; w++) {
+    const s = w * win;
+    const e = Math.min(data.length, s + win);
+    let sum = 0;
+    for (let i = s; i < e; i++) sum += data[i] * data[i];
+    env[w] = rmsToLevel(Math.sqrt(sum / Math.max(1, e - s)) * ENV_ANALYSER_SCALE);
+  }
+  return env;
+}
+
+let silentUrl = "";
+
+/** 재생 요소를 제스처 안에서 한 번 깨워 둘 50ms 무음 WAV */
+function silentWavUrl() {
+  if (silentUrl) return silentUrl;
+  const frames = Math.round(FILE_RATE * 0.05);
+  const blob = new Blob([wavHeader(frames * 2, FILE_RATE, 1), new ArrayBuffer(frames * 2)], { type: "audio/wav" });
+  silentUrl = URL.createObjectURL(blob);
+  return silentUrl;
+}
+
+/** 미디어 요소 이벤트 대기 (error·시간 초과면 reject) */
+function waitForMedia(el, type, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let timer = 0;
+    const cleanup = () => {
+      clearTimeout(timer);
+      el.removeEventListener(type, ok);
+      el.removeEventListener("error", bad);
+    };
+    const ok = () => {
+      cleanup();
+      resolve();
+    };
+    const bad = () => {
+      cleanup();
+      const code = el.error && el.error.code;
+      reject(new Error(`오디오 파일을 열 수 없습니다${code ? ` (코드 ${code})` : ""}`));
+    };
+    el.addEventListener(type, ok);
+    el.addEventListener("error", bad);
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("오디오 파일을 여는 데 너무 오래 걸립니다."));
+    }, timeoutMs);
+  });
+}
+
+function pageHidden() {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
 export class AudioEngine extends EventTarget {
   constructor() {
     super();
@@ -234,11 +394,20 @@ export class AudioEngine extends EventTarget {
 
     this._levelState = { master: 0, aux: 0, channels: [] };
 
-    // 출력 경로: "direct"(AudioContext.destination) 또는 "element"(MediaStream → 숨은 <audio>, 모바일용)
+    // 출력 경로: "direct"(AudioContext.destination), "element"(MediaStream → 숨은 <audio>),
+    // "file"(오프라인 렌더한 WAV 파일을 숨은 <audio src=blob>로 재생, 모바일 기본)
     this._outputPref = "direct";
     this._outputMode = "direct";
     this._streamDest = null;
     this._outEl = null;
+
+    // file 출력 상태
+    this._file = null;          // 현재 파일 세션 (_newFileSession)
+    this._fileEl = null;        // 숨은 <audio>
+    this._fileSrcKind = "";     // 요소의 소스: "" | "silent"(제스처용 무음) | "file"
+    this._fileUnlocked = false; // 제스처 안에서 한 번 재생해 둠
+    this._filePriming = false;
+    this._fileChannels = 2;     // 다음 파일 세션의 채널 수 (setFileOptions)
   }
 
   // ===================== 컨텍스트 =====================
@@ -250,6 +419,11 @@ export class AudioEngine extends EventTarget {
       const nav = globalThis.navigator;
       if (nav && nav.audioSession && nav.audioSession.type !== "playback") nav.audioSession.type = "playback";
     } catch (_) { /* 미지원 */ }
+    if (this._outputMode === "file") {
+      // 파일 재생은 AudioContext가 필요 없다 — 재생 요소만 제스처 안에서 깨워 둔다
+      await this._unlockFileElement();
+      return null;
+    }
     const ctx = this._ensureContext();
     // <audio> 출력은 사용자 제스처 안에서 바로 재생을 시작해야 하므로 await보다 먼저 호출한다
     const elementPlay = this._state !== "paused" ? this._playOutputElement() : null;
@@ -265,21 +439,45 @@ export class AudioEngine extends EventTarget {
   }
 
   /**
-   * 출력 경로 선택. "element"면 MediaStream → 숨은 <audio>로 내보내 모바일에서
-   * 무음 스위치 영향과 화면 꺼짐 시 중단을 줄인다. 재생이 막히면 자동으로 "direct"로 돌아간다.
+   * 출력 경로 선택.
+   * - "element": MediaStream → 숨은 <audio> (무음 스위치 영향 없음, 화면이 꺼지면 멈춤). 재생이 막히면 "direct"로.
+   * - "file": 음성을 파일로 이어 붙여 숨은 <audio src=blob>로 재생 (화면이 꺼져도 계속). 못 쓰면 "element"로.
    */
   setOutputMode(mode) {
+    if (mode === "file") {
+      if (this._fileSupported()) {
+        this._outputPref = "file";
+        this._outputMode = "file";
+        return;
+      }
+      mode = "element";
+    }
+    if (this._outputMode === "file") {
+      if (this._file) this.stop();
+      this._outputMode = "direct"; // 컨텍스트가 생기면 _connectOutput이 실제 경로로 바꾼다
+    }
     this._outputPref = mode === "element" ? "element" : "direct";
     if (this._ctx && this._ctx.state !== "closed") this._connectOutput();
   }
 
-  /** 실제로 쓰고 있는 출력 경로 ("direct" | "element") */
+  /** 실제로 쓰고 있는 출력 경로 ("direct" | "element" | "file") */
   get outputMode() {
     return this._outputMode;
   }
 
   /** 화면이 다시 켜졌을 때 등: 운영체제가 멈춘 오디오를 다시 깨운다 (일시정지 상태면 그대로) */
   wake() {
+    if (this._outputMode === "file") {
+      const f = this._file;
+      if (!f) return;
+      if (this._state !== "paused" && f.current && !f.loading && this._fileEl && this._fileEl.paused && !this._fileAtEnd(f)) {
+        this._filePlayElement(f);
+      }
+      this._fileConsiderSwap(f);
+      this._fileKick();
+      this._startTicker();
+      return;
+    }
     if (!this._ctx || this._state === "paused") return;
     if (this._ctx.state !== "running" && this._ctx.state !== "closed") {
       this._ctx.resume().catch(() => { /* 다음 사용자 조작 때 다시 시도 */ });
@@ -310,7 +508,7 @@ export class AudioEngine extends EventTarget {
       this._outputMode = "element";
     } else {
       this._compressor.connect(ctx.destination);
-      this._outputMode = "direct";
+      if (this._outputPref !== "file") this._outputMode = "direct";
       if (this._outEl) {
         try { this._outEl.pause(); } catch (_) { /* 무시 */ }
       }
@@ -428,8 +626,8 @@ export class AudioEngine extends EventTarget {
 
   /** 화자별 체인 + AUX 체인 구성 (새 회차마다 재호출 가능) */
   setupChannels(count, pans = DEFAULT_PANS[count]) {
-    // 이전 그래프에 연결된 소스는 끊기므로 먼저 정리
-    if (this._scheduled.length > 0) this.stop();
+    // 이전 그래프에 연결된 소스는 끊기므로 먼저 정리 (파일 재생은 이전 파일을 버린다)
+    if (this._scheduled.length > 0 || (this._file && this._file.clips.length > 0)) this.stop();
     this._applyConfig(count, pans);
     if (this._ctx && this._ctx.state !== "closed") this._buildChannels();
   }
@@ -536,6 +734,7 @@ export class AudioEngine extends EventTarget {
 
   /** 끊김 없이 예약 → { startTime, duration } */
   enqueue({ id, speakerIndex, audio, sampleRate, meta } = {}) {
+    if (this._outputMode === "file") return this._enqueueFile({ id, speakerIndex, audio, sampleRate, meta });
     const data = toFloat32(audio);
     const sr = validateSampleRate(sampleRate);
     const ctx = this._ensureContext();
@@ -613,6 +812,10 @@ export class AudioEngine extends EventTarget {
   }
 
   _tick() {
+    if (this._outputMode === "file") {
+      this._tickFile();
+      return;
+    }
     const ctx = this._ctx;
     if (!ctx) {
       this._stopTicker();
@@ -655,6 +858,14 @@ export class AudioEngine extends EventTarget {
   // ===================== 트랜스포트 =====================
 
   pause() {
+    if (this._outputMode === "file") {
+      if (this._state === "paused") return Promise.resolve();
+      this._setState("paused");
+      if (this._fileEl && this._fileSrcKind === "file") {
+        try { this._fileEl.pause(); } catch (_) { /* 무시 */ }
+      }
+      return Promise.resolve();
+    }
     if (!this._ctx || this._state === "paused") return Promise.resolve();
     this._setState("paused");
     if (this._outEl) {
@@ -666,6 +877,7 @@ export class AudioEngine extends EventTarget {
   }
 
   resume() {
+    if (this._outputMode === "file") return this._resumeFile();
     if (!this._ctx) return Promise.resolve();
     if (this._state === "paused") {
       this._setState(this._scheduled.length > 0 ? "playing" : "idle");
@@ -684,6 +896,7 @@ export class AudioEngine extends EventTarget {
   stop() {
     this._gen++;
     this._stopTicker();
+    if (this._file) this._fileClose();
     for (const clip of this._scheduled) {
       clip.source.onended = null;
       try { clip.source.stop(); } catch (_) { /* 이미 정지됨 */ }
@@ -703,6 +916,7 @@ export class AudioEngine extends EventTarget {
    * (재생 도중 버퍼가 잠깐 비는 것만으로는 멈추지 않는다 — 화면이 꺼진 동안 페이지가 정지되지 않게)
    */
   idleOutput() {
+    if (this._outputMode === "file") return; // 파일은 끝에 닿으면 스스로 멈춘다
     if (this._outEl && this._scheduled.length === 0) {
       try { this._outEl.pause(); } catch (_) { /* 무시 */ }
     }
@@ -719,6 +933,11 @@ export class AudioEngine extends EventTarget {
   }
 
   get bufferedSeconds() {
+    if (this._outputMode === "file") {
+      const f = this._file;
+      if (!f || !f.prev) return 0;
+      return Math.max(0, f.prev.endTime - this._filePos(f));
+    }
     if (!this._ctx || this._scheduled.length === 0) return 0;
     const now = this._ctx.currentTime;
     let maxEnd = 0;
@@ -729,6 +948,10 @@ export class AudioEngine extends EventTarget {
   }
 
   get pendingCount() {
+    if (this._outputMode === "file") {
+      const f = this._file;
+      return f ? f.clips.length - f.cursor : 0;
+    }
     let n = 0;
     for (const c of this._scheduled) if (!c.ended) n++;
     return n;
@@ -766,14 +989,12 @@ export class AudioEngine extends EventTarget {
         sum += v * v;
       }
     }
-    const rms = Math.sqrt(sum / buf.length);
-    if (rms <= 1e-6) return 0;
-    const db = 20 * Math.log10(rms);
-    return clamp((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB, 0, 1);
+    return rmsToLevel(Math.sqrt(sum / buf.length));
   }
 
   /** { master, aux, channels } — RMS를 dB 스케일로 0..1 매핑 (감쇠 스무딩 포함) */
   getLevels() {
+    if (this._outputMode === "file") return this._fileLevels();
     const n = this._count;
     if (!this._ctx || this._ctx.state === "closed") {
       return { master: 0, aux: 0, channels: new Array(n).fill(0) };
@@ -792,6 +1013,573 @@ export class AudioEngine extends EventTarget {
       // 측정 실패 시 이전 값 유지
     }
     return { master: st.master, aux: st.aux, channels: st.channels.slice() };
+  }
+
+  // ===================== 파일 재생 (file 출력) =====================
+  //
+  // 클립은 실시간과 같은 예약 규칙으로 파일 위치(초)를 받고, 렌더할 때까지만 음성을 들고 있다.
+  // 모인 클립을 블록(약 1분)씩 내보내기와 같은 체인으로 오프라인 렌더 → 22.05kHz 16bit PCM 조각으로 쌓고,
+  // 블록마다 [WAV 헤더 + 지금까지의 조각] 새 Blob(복사 없음)을 만든다. 재생 요소는 더 긴 파일로 갈아탄다.
+
+  _fileSupported() {
+    return typeof document !== "undefined"
+      && typeof Blob === "function"
+      && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+      && !!(globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext);
+  }
+
+  _ensureFileElement() {
+    if (this._fileEl) return this._fileEl;
+    const el = document.createElement("audio");
+    el.setAttribute("playsinline", "");
+    el.playsInline = true;
+    el.preload = "auto";
+    el.hidden = true;
+    el.setAttribute("aria-hidden", "true");
+    el.addEventListener("ended", () => this._onFileEnded());
+    el.addEventListener("pause", () => this._onFilePause());
+    el.addEventListener("play", () => this._onFilePlay());
+    (document.body || document.documentElement).appendChild(el);
+    this._fileEl = el;
+    return el;
+  }
+
+  /** 사용자 제스처 안에서 짧은 무음을 한 번 재생해 두어, 이후 제스처 없이도 파일을 재생할 수 있게 한다 */
+  _unlockFileElement() {
+    if (this._fileUnlocked || this._filePriming) return Promise.resolve();
+    const f = this._file;
+    if (f && (f.current || f.loading)) return Promise.resolve();
+    let el;
+    try {
+      el = this._ensureFileElement();
+    } catch (_) {
+      return Promise.resolve();
+    }
+    this._filePriming = true;
+    this._fileSrcKind = "silent";
+    let p;
+    try {
+      el.src = silentWavUrl();
+      p = el.play(); // await보다 먼저 — 제스처 안에서 호출되어야 한다
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    const primed = Promise.resolve(p)
+      .then(
+        () => { this._fileUnlocked = true; },
+        () => { /* 허용되지 않음 — 다음 제스처에서 다시 시도 */ },
+      )
+      .then(() => {
+        if (this._fileSrcKind === "silent") {
+          try { el.pause(); } catch (_) { /* 무시 */ }
+        }
+        this._filePriming = false;
+      });
+    // 재생 약속이 끝나지 않는 브라우저가 있어도 호출한 쪽이 멈추지 않게
+    return Promise.race([primed, new Promise((resolve) => setTimeout(resolve, 1500))]);
+  }
+
+  _newFileSession() {
+    if (this._count < 1) this._applyConfig(1, null);
+    const f = {
+      gen: this._gen,
+      mix: {
+        count: this._count,
+        pans: this._pans.slice(),
+        gains: this._gains.slice(),
+        mutes: this._mutes.slice(),
+        aux: { ...this._aux },
+      },
+      channels: this._fileChannels,
+      clips: [],          // { id, speakerIndex, meta, start, end, env, started, ended } (음성 없음)
+      cursor: 0,          // 아직 끝나지 않은 첫 클립
+      pending: [],        // 아직 렌더하지 않은 { data, sr, idx, startTime, endTime }
+      prev: null,         // 마지막 클립 { startTime, endTime, speakerIndex } — 예약 규칙용
+      parts: [],          // 렌더한 PCM Blob 조각
+      dataBytes: 0,
+      blockStart: 0,      // 렌더한 구간의 끝(초) = 다음 블록 시작
+      eos: false,         // endStream() — 이번 실행의 줄을 다 넣음
+      finalRendered: false,
+      latest: null,       // 가장 최근 파일 { blob, duration, complete, sampleRate, channels }
+      current: null,      // 재생 요소에 올린 파일
+      url: "",
+      loading: false,
+      broken: false,      // 파일 열기 실패 → 재개 때 다시 연다
+      waiting: false,     // 재생이 파일 끝에서 다음 파일을 기다리는 중
+      pos: 0,             // 마지막으로 안 재생 위치(초)
+      rendering: false,
+      renderQueued: false,
+      renderFails: 0,
+      pendingDrain: false,
+    };
+    this._file = f;
+    return f;
+  }
+
+  _enqueueFile({ id, speakerIndex, audio, sampleRate, meta }) {
+    const data = toFloat32(audio);
+    const sr = validateSampleRate(sampleRate);
+    let f = this._file;
+    if (!f || f.gen !== this._gen) f = this._newFileSession();
+    const idx = this._resolveIndex(speakerIndex, f.mix.count);
+    const duration = data.length / sr;
+    // 줄이 겹치지 않게 (블록을 줄 사이 무음에서 끊는다)
+    const overlap = Math.min(this._overlapSec, FILE_MAX_OVERLAP_SEC);
+    let startTime = f.prev ? computeNextStart(f.prev, idx, overlap) : EXPORT_LEAD_IN;
+    if (startTime < f.blockStart + 0.02) startTime = f.blockStart + 0.02; // 이미 렌더한 구간 뒤로
+    const endTime = startTime + duration;
+    f.clips.push({ id, speakerIndex: idx, meta, start: startTime, end: endTime, env: levelEnvelope(data, sr), started: false, ended: false });
+    f.pending.push({ data, sr, idx, startTime, endTime });
+    f.prev = { startTime, endTime, speakerIndex: idx };
+    f.pendingDrain = true;
+    if (f.eos || f.finalRendered) {
+      // endStream 뒤에 더 들어오면 파일을 다시 연다
+      f.eos = false;
+      f.finalRendered = false;
+    }
+    if (this._state === "idle") this._setState("playing");
+    this._fileKick();
+    this._startTicker();
+    return { startTime, duration };
+  }
+
+  _fileKick() {
+    const f = this._file;
+    if (!f || f.gen !== this._gen) return;
+    if (f.rendering) {
+      f.renderQueued = true;
+      return;
+    }
+    f.rendering = true;
+    f.renderQueued = false;
+    this._fileRenderLoop(f).then(
+      () => {
+        f.rendering = false;
+        f.renderFails = 0;
+        if (f.renderQueued && this._file === f) this._fileKick();
+      },
+      (err) => {
+        f.rendering = false;
+        if (this._file !== f || f.gen !== this._gen) return;
+        f.renderFails += 1;
+        console.warn("[AudioEngine] 파일 렌더링 실패:", err);
+        if (f.renderFails < 3) {
+          setTimeout(() => this._fileKick(), 1500 * f.renderFails);
+          return;
+        }
+        f.renderFails = 0;
+        this.pause();
+        this._emit("playblocked", { reason: String((err && err.message) || err || ""), kind: "error" });
+      },
+    );
+  }
+
+  async _fileRenderLoop(f) {
+    for (;;) {
+      if (this._file !== f || f.gen !== this._gen) return;
+      f.renderQueued = false;
+      const plan = this._filePlan(f);
+      if (!plan) return;
+      await this._fileRenderBlock(f, plan);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  /** 지금 렌더할 블록 → { count, end, final } 또는 null */
+  _filePlan(f) {
+    const pend = f.pending;
+    if (pend.length === 0) {
+      if (f.eos && !f.finalRendered) {
+        const lastEnd = f.prev ? f.prev.endTime : f.blockStart;
+        return { count: 0, end: Math.max(f.blockStart + 0.05, lastEnd + EXPORT_TAIL), final: true };
+      }
+      return null;
+    }
+    const lastEnd = pend[pend.length - 1].endTime;
+    const need = !f.latest || f.waiting || f.blockStart - this._filePos(f) < FILE_LOW_WATER_SEC;
+    if (!f.eos && !need && lastEnd - f.blockStart < FILE_BLOCK_SEC) return null;
+    let count = 1;
+    while (count < pend.length && pend[count].endTime - f.blockStart <= FILE_MAX_BLOCK_SEC) count++;
+    const lastIn = pend[count - 1].endTime;
+    if (count < pend.length) return { count, end: (lastIn + pend[count].startTime) / 2, final: false };
+    if (f.eos) return { count, end: lastIn + EXPORT_TAIL, final: true };
+    // 다음 클립을 아직 모름: 가능한 가장 짧은 줄 간격의 절반에서 끊는다
+    const overlap = Math.min(this._overlapSec, FILE_MAX_OVERLAP_SEC);
+    return { count, end: lastIn + Math.max(0.01, (TURN_GAP - overlap) / 2), final: false };
+  }
+
+  async _fileRenderBlock(f, plan) {
+    const OfflineCtor = globalThis.OfflineAudioContext || globalThis.webkitOfflineAudioContext;
+    const startFrame = Math.round(f.blockStart * FILE_RATE);
+    const endFrame = Math.max(startFrame + 1, Math.round(plan.end * FILE_RATE));
+    const frames = endFrame - startFrame;
+    const bytes = frames * 2 * f.channels;
+    if (f.dataBytes + bytes > WAV_MAX_DATA_BYTES) throw new Error("음성 파일이 WAV 한도를 넘습니다.");
+    const items = f.pending.slice(0, plan.count);
+    let pcm;
+    if (items.length === 0) {
+      pcm = new ArrayBuffer(bytes); // 무음 꼬리
+    } else {
+      const rendered = await this._renderBlock(OfflineCtor, f.mix, items, startFrame * 2, frames * 2);
+      if (this._file !== f || f.gen !== this._gen) return;
+      const left = decimate2(rendered.getChannelData(0), frames);
+      const right = rendered.numberOfChannels > 1 ? decimate2(rendered.getChannelData(1), frames) : left;
+      pcm = pcm16FromChannels(left, right, f.channels);
+    }
+    f.parts.push(new Blob([pcm]));
+    f.dataBytes += bytes;
+    f.blockStart = endFrame / FILE_RATE;
+    f.pending.splice(0, items.length); // 렌더한 클립의 음성은 놓는다
+    this._fileSnapshot(f, plan.final);
+  }
+
+  _fileSnapshot(f, final) {
+    const complete = !!final && f.eos && f.pending.length === 0;
+    if (complete) f.finalRendered = true;
+    const blob = new Blob([wavHeader(f.dataBytes, FILE_RATE, f.channels), ...f.parts], { type: "audio/wav" });
+    f.latest = { blob, duration: f.blockStart, complete, sampleRate: FILE_RATE, channels: f.channels };
+    this._fileConsiderSwap(f);
+    if (complete) this._emitFileStatus();
+  }
+
+  _filePos(f) {
+    const el = this._fileEl;
+    if (!f.current || f.loading || !el || this._fileSrcKind !== "file") return f.pos;
+    return el.currentTime || 0;
+  }
+
+  _fileAtEnd(f) {
+    const el = this._fileEl;
+    if (!f.current || !el) return false;
+    return el.ended || (el.currentTime || 0) >= f.current.duration - 0.05;
+  }
+
+  /** 재생 위치가 줄 사이 무음이고 다음 줄까지 충분히 남았는가 */
+  _fileInGap(f, pos) {
+    const clips = f.clips;
+    let i = f.cursor;
+    while (i < clips.length && clips[i].end <= pos) i++;
+    const next = clips[i];
+    if (!next) return true;
+    if (pos >= next.start) return false;
+    return next.start - pos >= FILE_SWAP_GAP_SEC;
+  }
+
+  /** 더 긴 새 파일로 갈아탈지 판단 */
+  _fileConsiderSwap(f) {
+    if (this._file !== f || f.gen !== this._gen || f.loading) return;
+    const snap = f.latest;
+    if (!snap || snap === f.current) return;
+    const cur = f.current;
+    if (!cur) {
+      this._fileLoad(f, snap, f.pos);
+      return;
+    }
+    const finishing = snap.complete && !cur.complete;
+    if (snap.duration <= cur.duration + 1e-3 && !finishing) return;
+    const el = this._fileEl;
+    const pos = el ? el.currentTime || 0 : f.pos;
+    const hidden = pageHidden();
+    if (f.waiting || this._fileAtEnd(f)) {
+      this._fileLoad(f, snap, Math.min(pos, cur.duration));
+      return;
+    }
+    if (this._state === "paused") {
+      // 숨겨진 채 일시정지면 그대로 (잠금 화면의 재생 컨트롤을 지키기 위해)
+      if (!hidden) this._fileLoad(f, snap, pos);
+      return;
+    }
+    if (hidden) return; // 화면이 꺼진 동안은 끝에 닿았을 때만 갈아탄다
+    const want = finishing
+      || cur.duration - pos < FILE_SWAP_REMAIN_SEC
+      || snap.duration - cur.duration >= FILE_SWAP_GROW_SEC;
+    if (want && this._fileInGap(f, pos)) this._fileLoad(f, snap, pos);
+  }
+
+  async _fileLoad(f, snap, pos) {
+    const el = this._ensureFileElement();
+    const prevUrl = f.url;
+    const url = URL.createObjectURL(snap.blob);
+    const target = clamp(toFiniteNumber(pos, 0), 0, Math.max(0, snap.duration - 0.01));
+    f.loading = true;
+    f.url = url;
+    f.current = snap;
+    f.waiting = false;
+    f.broken = false;
+    f.pos = target;
+    this._fileSrcKind = "file";
+    try {
+      el.src = url;
+      await waitForMedia(el, "loadedmetadata", FILE_LOAD_TIMEOUT_MS);
+      if (this._file !== f || f.gen !== this._gen) return;
+      if (target > 0) {
+        try { el.currentTime = target; } catch (_) { /* 재생 뒤 다시 시도 */ }
+      }
+    } catch (err) {
+      if (this._file !== f || f.gen !== this._gen) return;
+      f.loading = false;
+      f.broken = true;
+      console.warn("[AudioEngine] 음성 파일을 열지 못했습니다:", err);
+      this._setState("paused");
+      this._emit("playblocked", { reason: String((err && err.message) || err || ""), kind: "error" });
+      return;
+    } finally {
+      if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 1000);
+    }
+    f.loading = false;
+    if (this._state !== "paused") {
+      const played = await this._filePlayElement(f);
+      if (this._file !== f || f.gen !== this._gen) return;
+      if (played && target > 0 && Math.abs((el.currentTime || 0) - target) > 0.25) {
+        try { el.currentTime = target; } catch (_) { /* 무시 */ }
+      }
+    }
+    this._emitFileStatus();
+    this._startTicker();
+    this._fileConsiderSwap(f); // 여는 동안 더 새 파일이 나왔을 수 있다
+  }
+
+  /** 재생 요소 재생 → Promise<boolean> (막히면 일시정지 + playblocked) */
+  _filePlayElement(f) {
+    const el = this._fileEl;
+    if (!el) return Promise.resolve(false);
+    let p;
+    try {
+      p = el.play();
+    } catch (err) {
+      this._fileBlocked(f, err);
+      return Promise.resolve(false);
+    }
+    return Promise.resolve(p).then(
+      () => true,
+      (err) => {
+        this._fileBlocked(f, err);
+        return false;
+      },
+    );
+  }
+
+  _fileBlocked(f, err) {
+    if (this._file !== f || f.gen !== this._gen) return;
+    if (err && err.name === "AbortError") return; // 소스 교체로 중단 — 새 파일이 이어서 재생
+    console.warn("[AudioEngine] 파일 재생이 막혔습니다:", err);
+    this._setState("paused");
+    this._emit("playblocked", {
+      reason: String((err && err.message) || err || ""),
+      kind: err && err.name === "NotAllowedError" ? "autoplay" : "error",
+    });
+  }
+
+  _resumeFile() {
+    const f = this._file;
+    if (this._state === "paused") this._setState(f && f.pendingDrain ? "playing" : "idle");
+    if (!f) return Promise.resolve();
+    let p = Promise.resolve();
+    if (f.broken && !f.loading) {
+      const snap = f.latest || f.current;
+      if (snap) {
+        f.current = null; // 다시 연다
+        p = this._fileLoad(f, snap, f.pos);
+      }
+    } else if (f.current && !f.loading && this._fileEl && this._fileEl.paused && !this._fileAtEnd(f)) {
+      p = this._filePlayElement(f); // 제스처 안에서 바로 재생
+    }
+    this._fileConsiderSwap(f);
+    this._fileKick();
+    this._startTicker();
+    return p.then(() => undefined);
+  }
+
+  _onFileEnded() {
+    const f = this._file;
+    if (!f || this._fileSrcKind !== "file" || f.loading || !f.current) return;
+    f.pos = f.current.duration;
+    if (!f.current.complete) f.waiting = true;
+    this._fileKick();
+    this._fileConsiderSwap(f);
+    this._startTicker();
+  }
+
+  _onFilePause() {
+    const f = this._file;
+    const el = this._fileEl;
+    if (!f || !el || this._fileSrcKind !== "file" || f.loading || this._filePriming) return;
+    if (this._fileAtEnd(f)) return; // 파일 끝 (다음 파일을 기다림)
+    // 운영체제·다른 앱·이어폰 분리 등으로 멈춤
+    if (this._state === "playing") this._setState("paused");
+  }
+
+  _onFilePlay() {
+    const f = this._file;
+    if (!f || this._fileSrcKind !== "file" || f.loading || this._filePriming) return;
+    if (this._state === "paused") this._setState(f.pendingDrain ? "playing" : "idle");
+  }
+
+  _tickFile() {
+    const f = this._file;
+    if (!f) {
+      this._stopTicker();
+      return;
+    }
+    const el = this._fileEl;
+    const gen = this._gen;
+    if (el && f.current && !f.loading && this._fileSrcKind === "file") {
+      f.pos = el.currentTime || 0;
+      if (!f.current.complete && this._fileAtEnd(f)) f.waiting = true;
+    }
+    const pos = f.pos;
+    const clips = f.clips;
+    while (f.current && f.cursor < clips.length) {
+      const c = clips[f.cursor];
+      if (pos < c.start) break;
+      if (!c.started) {
+        c.started = true;
+        this._emit("linestart", { id: c.id, speakerIndex: c.speakerIndex, meta: c.meta });
+        if (this._gen !== gen || this._file !== f) return;
+      }
+      if (pos < c.end) break;
+      c.ended = true;
+      f.cursor += 1;
+      this._emit("lineend", { id: c.id, speakerIndex: c.speakerIndex, meta: c.meta });
+      if (this._gen !== gen || this._file !== f) return;
+    }
+    if (f.waiting) this._fileKick();
+    this._fileConsiderSwap(f);
+    if (f.cursor >= clips.length && f.pending.length === 0 && !f.loading) {
+      this._stopTicker();
+      if (f.pendingDrain) {
+        f.pendingDrain = false;
+        if (this._state === "playing") this._setState("idle");
+        this._emit("drain", {});
+      }
+    }
+  }
+
+  _fileLevels() {
+    const n = this._count;
+    const st = this._levelState;
+    if (!Array.isArray(st.channels) || st.channels.length !== n) st.channels = new Array(n).fill(0);
+    const now = new Array(n).fill(0);
+    let master = 0;
+    let aux = 0;
+    const f = this._file;
+    const el = this._fileEl;
+    if (f && el && f.current && !f.loading && !el.paused && this._fileSrcKind === "file") {
+      const pos = el.currentTime || 0;
+      for (let i = f.cursor; i < f.clips.length; i++) {
+        const c = f.clips[i];
+        if (c.start > pos) break;
+        if (pos >= c.end || !c.env) continue;
+        const v = c.env[Math.min(c.env.length - 1, Math.floor((pos - c.start) * ENV_RATE))] || 0;
+        if (c.speakerIndex >= 0 && c.speakerIndex < n) now[c.speakerIndex] = Math.max(now[c.speakerIndex], v);
+        else aux = Math.max(aux, v);
+        master = Math.max(master, v);
+      }
+    }
+    const smooth = (prev, next) => Math.max(next, prev * LEVEL_DECAY);
+    st.master = smooth(st.master, master);
+    st.aux = smooth(st.aux, aux);
+    for (let i = 0; i < n; i++) st.channels[i] = smooth(st.channels[i], now[i]);
+    return { master: st.master, aux: st.aux, channels: st.channels.slice() };
+  }
+
+  /** 파일 세션을 버린다 (보관할 파일은 그 전에 completeFile()) */
+  _fileClose() {
+    const f = this._file;
+    this._file = null;
+    const el = this._fileEl;
+    if (el && this._fileSrcKind === "file") {
+      try { el.pause(); } catch (_) { /* 무시 */ }
+      try {
+        el.removeAttribute("src");
+        el.load();
+      } catch (_) { /* 무시 */ }
+      this._fileSrcKind = "";
+    }
+    if (f && f.url) {
+      const url = f.url;
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+  }
+
+  _emitFileStatus() {
+    this._emit("filestatus", this.fileStatus);
+  }
+
+  /** file 모드 파일 채널: 2(스테레오, 기본) | 1(모노). 다음 파일 세션부터 적용 */
+  setFileOptions({ channels } = {}) {
+    if (channels !== undefined) this._fileChannels = Number(channels) === 1 ? 1 : 2;
+  }
+
+  /** 이번 실행의 줄을 다 넣었음 → file 모드는 남은 줄을 렌더해 파일을 '전체'로 완성 (다른 모드는 무시) */
+  endStream() {
+    if (this._outputMode !== "file") return;
+    const f = this._file;
+    if (!f || f.gen !== this._gen || f.eos) return;
+    f.eos = true;
+    this._fileKick();
+  }
+
+  /** 재생 중인 파일 기준 상태 */
+  get fileStatus() {
+    const f = this._outputMode === "file" ? this._file : null;
+    if (!f) return { active: false, started: false, complete: false, remaining: 0, total: 0, waiting: false };
+    const cur = f.current;
+    return {
+      active: true,
+      started: !!cur,
+      complete: !!(cur && cur.complete),
+      remaining: cur ? Math.max(0, cur.duration - this._filePos(f)) : 0,
+      total: cur ? cur.duration : 0,
+      waiting: !!f.waiting,
+    };
+  }
+
+  /** '전체'로 완성된 파일 또는 null */
+  completeFile() {
+    const f = this._outputMode === "file" ? this._file : null;
+    if (!f || !f.latest || !f.latest.complete) return null;
+    return {
+      blob: f.latest.blob,
+      duration: f.latest.duration,
+      sampleRate: f.latest.sampleRate,
+      channels: f.latest.channels,
+      clips: f.clips.map((c) => ({ id: c.id, speakerIndex: c.speakerIndex, meta: c.meta, start: c.start, end: c.end, env: c.env })),
+    };
+  }
+
+  /** completeFile()로 받아 둔 파일을 처음부터 재생 (합성 없음). mapMeta(meta)로 이벤트에 실을 meta를 바꾼다 */
+  playFile(file, { mapMeta } = {}) {
+    if (this._outputMode !== "file") throw new Error("파일 재생 모드가 아닙니다.");
+    if (!file || !file.blob || !Array.isArray(file.clips)) throw new Error("재생할 파일이 없습니다.");
+    this.stop();
+    const f = this._newFileSession();
+    const channels = file.channels === 1 ? 1 : 2;
+    const duration = toFiniteNumber(file.duration, 0);
+    f.channels = channels;
+    f.clips = file.clips.map((c) => ({
+      id: c.id,
+      speakerIndex: c.speakerIndex,
+      meta: typeof mapMeta === "function" ? mapMeta(c.meta) : c.meta,
+      start: c.start,
+      end: c.end,
+      env: c.env,
+      started: false,
+      ended: false,
+    }));
+    const last = f.clips[f.clips.length - 1];
+    f.prev = last ? { startTime: last.start, endTime: last.end, speakerIndex: last.speakerIndex } : null;
+    // 이어서 더 넣어도 되게 기존 PCM을 조각으로 둔다 (slice는 복사하지 않는다)
+    f.parts = [file.blob.slice(44)];
+    f.dataBytes = Math.max(0, file.blob.size - 44);
+    f.blockStart = duration;
+    f.eos = true;
+    f.finalRendered = true;
+    f.latest = { blob: file.blob, duration, complete: true, sampleRate: FILE_RATE, channels };
+    f.pendingDrain = f.clips.length > 0;
+    this._setState("playing");
+    this._fileConsiderSwap(f);
+    this._startTicker();
   }
 
   // ===================== WAV 내보내기 =====================

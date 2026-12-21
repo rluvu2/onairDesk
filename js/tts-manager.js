@@ -67,6 +67,8 @@ export class TTSManager extends EventTarget {
     this._queue = [];
     /** 워커에서 처리 중인 합성 작업 (최대 1개) */
     this._current = null;
+    /** true면 새 작업을 워커로 보내지 않고 기다린다 (화면이 숨겨진 모바일) */
+    this._held = false;
 
     this._initPromise = null;
     this._initOptions = null; // 워커 재시작 시 자동 재초기화를 위한 마지막 init 옵션
@@ -202,6 +204,15 @@ export class TTSManager extends EventTarget {
         /* 무시 */
       }
     }
+  }
+
+  /**
+   * true면 아직 워커로 보내지 않은 합성 작업을 보내지 않고 기다린다(처리 중인 1개는 그대로 끝남),
+   * false면 다시 보낸다. 화면이 숨겨진 모바일에서 백그라운드 GPU 작업이 실패하지 않게 쓴다.
+   */
+  holdDispatch(on) {
+    this._held = !!on;
+    if (!this._held) this._pump();
   }
 
   /**
@@ -395,7 +406,7 @@ export class TTSManager extends EventTarget {
 
   /** 대기 중 합성 작업을 하나 꺼내 워커로 전송 (한 번에 하나씩) */
   _pump() {
-    if (this._disposed || this._current || !this._ready || !this._worker) return;
+    if (this._disposed || this._held || this._current || !this._ready || !this._worker) return;
 
     while (this._queue.length > 0 && !this._current) {
       const job = this._queue.shift();
