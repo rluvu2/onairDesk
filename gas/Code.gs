@@ -14,7 +14,7 @@
 
 // ───────────────────────────── 상수 ─────────────────────────────
 
-var VERSION = "1.4.1";
+var VERSION = "1.4.2";
 var SERVICE_NAME = "onair-desk";
 
 var ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
@@ -218,7 +218,8 @@ function handleRequest_(body) {
       list: actionList_,
       load: actionLoad_,
       suggest: actionSuggest_,
-      importEpisodes: actionImportEpisodes_
+      importEpisodes: actionImportEpisodes_,
+      resume: actionResume_
     };
     if (!Object.prototype.hasOwnProperty.call(handlers, action)) {
       throw appError_("BAD_REQUEST", "알 수 없는 action입니다: " + action.slice(0, 40));
@@ -749,6 +750,22 @@ function actionFinish_(p) {
       } else {
         e.status = "stopped";
       }
+      e.updatedAt = isoNow_();
+      return true;
+    });
+  });
+  return { episode: ep };
+}
+
+/** 정지된 회차를 다시 열기 (운영·개발용): stopped → live, 이후 turn으로 이어 만든다 */
+function actionResume_(p) {
+  var id = requireEpisodeId_(p.episodeId);
+  var ep = withLock_(function () {
+    return updateEpisode_(id, function (e) {
+      if (e.status === "live") return false;
+      if (e.status === "complete") throw appError_("EPISODE_CLOSED", "이미 완성된 회차입니다.");
+      if (e.status !== "stopped") throw appError_("BAD_REQUEST", "정지된 회차만 다시 열 수 있습니다 (현재 " + e.status + ").");
+      e.status = e.lineCount >= e.plannedLines ? "complete" : "live";
       e.updatedAt = isoNow_();
       return true;
     });
