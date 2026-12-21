@@ -3566,6 +3566,7 @@ function wireEvents() {
 
   // 접속: PIN + [입장]
   dom.btnConnect.addEventListener("click", () => openConnectDialog());
+  if (dom.btnInstall) dom.btnInstall.addEventListener("click", () => installApp());
   dom.connectForm.addEventListener("submit", (e) => {
     e.preventDefault();
     enterStudio();
@@ -3626,6 +3627,89 @@ function wireEvents() {
   });
 }
 
+/* ===== 앱 설치(PWA) ===== */
+// iPhone·iPad: 설치 API가 없어 '홈 화면에 추가' 방법을 안내한다
+const IS_IOS = (() => {
+  try {
+    const ua = navigator.userAgent || "";
+    return /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+  } catch {
+    return false;
+  }
+})();
+const IOS_INSTALL_HINT = "공유 버튼(네모에 위쪽 화살표) → '홈 화면에 추가'를 누르세요.";
+const install = { prompt: null, installed: false };
+
+function isStandaloneApp() {
+  try {
+    if (navigator.standalone === true) return true;
+    return !!(window.matchMedia
+      && window.matchMedia("(display-mode: standalone), (display-mode: fullscreen), (display-mode: minimal-ui)").matches);
+  } catch {
+    return false;
+  }
+}
+
+function renderInstallButton() {
+  const btn = dom.btnInstall;
+  if (!btn) return;
+  const canPrompt = !!install.prompt;
+  btn.hidden = install.installed || isStandaloneApp() || !(canPrompt || IS_IOS);
+  btn.title = canPrompt ? "ON AIR DESK를 앱으로 설치합니다" : "홈 화면에 추가하는 방법";
+}
+
+async function installApp() {
+  const promptEvent = install.prompt;
+  if (!promptEvent) {
+    if (IS_IOS) showToast(IOS_INSTALL_HINT);
+    return;
+  }
+  install.prompt = null; // 설치 창 이벤트는 한 번만 쓸 수 있다
+  renderInstallButton();
+  try {
+    await promptEvent.prompt();
+    const choice = await promptEvent.userChoice;
+    addLog("info", choice && choice.outcome === "accepted" ? "앱 설치를 시작했습니다." : "앱 설치를 취소했습니다.");
+  } catch (err) {
+    addLog("warn", `앱 설치 창을 열지 못했습니다: ${describeError(err)}`);
+  }
+}
+
+// 설치 창 이벤트는 부팅 전에 올 수도 있으므로 모듈 최상위에서 바로 받는다 (버튼 표시는 DOM 준비 뒤)
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault(); // 브라우저 미니 배너 대신 헤더의 [앱 설치]
+  install.prompt = e;
+  renderInstallButton();
+});
+window.addEventListener("appinstalled", () => {
+  install.prompt = null;
+  install.installed = true;
+  renderInstallButton();
+  const msg = "앱으로 설치했습니다. 홈 화면에서 ON AIR DESK를 실행하세요.";
+  addLog("info", msg);
+  showToast(msg);
+});
+try {
+  const mq = window.matchMedia ? window.matchMedia("(display-mode: standalone)") : null;
+  if (mq && typeof mq.addEventListener === "function") mq.addEventListener("change", () => renderInstallButton());
+} catch { /* noop */ }
+
+/** 서비스 워커(앱 화면 파일 캐시, 네트워크 우선) — 페이지 load 뒤 등록. 실패해도 앱 동작에는 영향 없음 */
+function registerServiceWorker() {
+  try {
+    if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+  } catch {
+    return;
+  }
+  const register = () => {
+    navigator.serviceWorker.register(new URL("../sw.js", import.meta.url).href).catch((err) => {
+      console.warn("[ON AIR] 서비스 워커 등록 실패:", err);
+    });
+  };
+  if (document.readyState === "complete") register();
+  else window.addEventListener("load", register, { once: true });
+}
+
 /* ===== 부팅 ===== */
 function cacheDom() {
   const ids = [
@@ -3648,8 +3732,8 @@ function cacheDom() {
   }
   dom.desk = document.querySelector(".desk[data-view]");
   if (!dom.desk) missing.push(".desk[data-view]");
-  // 없어도 동작하는 요소 (모바일 모델 버튼, 화면 켜둠, 회차 표지)
-  for (const id of ["btnLoadModel", "btnWakeLock", "programCover"]) dom[id] = document.getElementById(id);
+  // 없어도 동작하는 요소 (모바일 모델 버튼, 화면 켜둠, 회차 표지, 앱 설치)
+  for (const id of ["btnLoadModel", "btnWakeLock", "programCover", "btnInstall"]) dom[id] = document.getElementById(id);
   return missing;
 }
 
@@ -3693,6 +3777,7 @@ function boot() {
   refreshStrips();
   renderStudioInfo();
   renderWakeLockButton();
+  renderInstallButton();
   setupMediaSession();
   setTurnCounter(0, 0);
   setAdLamp(false);
@@ -3725,6 +3810,7 @@ function boot() {
     setHint("접속 PIN을 입력하세요.", true);
     openConnectDialog();
   }
+  registerServiceWorker();
 }
 
 if (document.readyState === "loading") {

@@ -3088,7 +3088,16 @@ button:disabled {
 }
 
 .header-connect {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-left: auto;
+}
+
+/* 앱 설치(PWA) — 설치할 수 있을 때만 보임 */
+.desk-header .btn-install {
+  border-color: #4d3a0b;
+  color: var(--amber);
 }
 
 .desk-header > .screw {
